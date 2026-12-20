@@ -28,7 +28,9 @@ const ROUND_START_TIMES_BY_TOURNAMENT: Record<number, string[]> = {
   7: ['09:15', '10:25', '11:35', '12:45', '13:50', '15:00', '16:10', '17:20'],
 };
 // 次に入力する大会の回（運営都合で第7回が第6回より先に開催される）。管理者が画面から手動で変更できる。
-const DEFAULT_TOURNAMENT_NO = '7';
+// 大会の回と回戦数の固定。ここを null にすると、これまでどおり画面から変更できる（大会が終わったら null か次の回に書き換える）
+const FIXED_TOURNAMENT: { no: number; rounds: number } | null = { no: 6, rounds: 9 };
+const DEFAULT_TOURNAMENT_NO = FIXED_TOURNAMENT ? String(FIXED_TOURNAMENT.no) : '7';
 // 卓の名前は、すべての大会で「1卓・2卓・3卓…」と表示する。
 // （第7回だけ色名［白卓・橙卓・黒卓］で呼ぶ仕様は、大会が終了したため廃止した。
 //   特定の回だけ名前や色を変えたい場合は、下の2つに「回の番号: [...]」を追加する）
@@ -2833,7 +2835,19 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
 
 let currentCache: { stamp: string; json: string } | null = null;
 
+// 参加者の選択と出場限定（特別プロを含む）の控え。大会のリセット・過去大会への登録で大会データが消えても、ここから自動で戻す
+type EntrySettings = { entryPlayerIds: string[]; playerLimits: Record<string, PlayerLimit> };
 const api = {
+  getEntrySettings: async (): Promise<EntrySettings | null> => {
+    const { data, error } = await supabase.from('tournaments').select('data').eq('id', 'entry_settings').maybeSingle();
+    if (error || !data?.data) return null; // 読めないときは「無い」とみなして何も上書きしない
+    return { entryPlayerIds: Array.isArray(data.data.entryPlayerIds) ? data.data.entryPlayerIds.filter((x: any) => typeof x === 'string') : [], playerLimits: normalizePlayerLimits(data.data.playerLimits) };
+  },
+  saveEntrySettings: async (v: EntrySettings): Promise<boolean> => {
+    const { error } = await supabase.from('tournaments').upsert({ id: 'entry_settings', data: v, updated_at: new Date().toISOString() });
+    if (error) { console.error('参加者・出場限定の控えの保存エラー:', error); return false; }
+    return true;
+  },
   // tournaments テーブルの別の行 id='print_settings' に保存（大会をリセットしても消えない）
   getPrintSettings: async (): Promise<PrintSettings> => {
     const { data, error } = await supabase.from('tournaments').select('data').eq('id', 'print_settings').maybeSingle();
@@ -3220,7 +3234,7 @@ export default function Home() {
   
   // いま入力している大会の回（過去大会として登録するとき「第N回」になる）。管理者が手動で設定できる
   const [tournamentNo, setTournamentNo] = useState(DEFAULT_TOURNAMENT_NO);
-  const [roundsCount, setRoundsCount] = useState(ROUND_START_TIMES_BY_TOURNAMENT[Number(DEFAULT_TOURNAMENT_NO)]?.length ?? 4);
+  const [roundsCount, setRoundsCount] = useState(FIXED_TOURNAMENT ? FIXED_TOURNAMENT.rounds : (ROUND_START_TIMES_BY_TOURNAMENT[Number(DEFAULT_TOURNAMENT_NO)]?.length ?? 4));
   // この回の開始目安（回ごとに異なる）
   const scheduleTimes = scheduleFor(tournamentNo);
   // 卓の表示名（1卓／2卓…）
@@ -3241,7 +3255,7 @@ export default function Home() {
   const tableTextWithIcon = (n?: number) => `${tableColor(n)?.emoji || ''}${tableName(n)}`;
   // 大会の回を変更する。開始目安が決まっている回で、まだエントリー中なら回戦数もそれに合わせる
   const handleChangeTournamentNo = (v: string) => {
-    if (!isAdmin) return;
+    if (!isAdmin || FIXED_TOURNAMENT) return;
     const cleaned = v.replace(/[^0-9]/g, '').slice(0, 3);
     setTournamentNo(cleaned);
     const sched = ROUND_START_TIMES_BY_TOURNAMENT[Number(cleaned)];
@@ -3353,6 +3367,7 @@ export default function Home() {
       ]);
       setDbPlayers(players);
       applyTournamentData(current);
+      if (!current) { const saved = await api.getEntrySettings(); if (saved) { setEntryPlayerIds(saved.entryPlayerIds); setPlayerLimits(saved.playerLimits); } }
       const pre = normalizeNextEntry(nextRaw);
       nextEntryRef.current = pre;
       setNextEntry(pre);
@@ -3388,6 +3403,7 @@ export default function Home() {
       if (sched) setRoundsCount(sched.length);
     }
     setPlayerLimits(normalizePlayerLimits(current.playerLimits));
+    if (FIXED_TOURNAMENT) { setTournamentNo(String(FIXED_TOURNAMENT.no)); setRoundsCount(FIXED_TOURNAMENT.rounds); }
     setDrawingAnnounced(!!current.drawingAnnounced);
     if (current.timer) setTimerState(normalizeTimer(current.timer));
     if (current.seating) {
@@ -3450,6 +3466,15 @@ export default function Home() {
 
   const [unsavedSubmit, setUnsavedSubmit] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
+  const skipEntryMirror = useRef(true); // 起動直後と、大会のクリアによる空への変更は、控えに保存しない
+  useEffect(() => {
+    if (!isLoaded || !isAdmin) return;
+    if (skipEntryMirror.current) { skipEntryMirror.current = false; return; }
+    if (entryPlayerIds.length === 0 && Object.keys(playerLimits).length === 0) return;
+    const t = setTimeout(() => { api.saveEntrySettings({ entryPlayerIds, playerLimits }); }, 800);
+    return () => clearTimeout(t);
+  }, [isLoaded, isAdmin, entryPlayerIds, playerLimits]);
+
   // 送信内容をサーバーに保存できていないときは、保存できるまで自動で5秒おきに再試行する
   useEffect(() => {
     if (!unsavedSubmit) return;
@@ -4889,7 +4914,8 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       await api.saveArchive({ name, ruleName: RULE_NAME, standings, hanchans: [...hanchans].reverse().map((h, i) => ({ ...h, no: i + 1 })), penalties });
       // 2. 今大会の進行をクリア（通算ポイントは取り消さない）
       await api.clearCurrentTournament();
-      setSeating([]); setEntryPlayerIds([]); setPlayerLimits({}); setDrawingAnnounced(false);
+      setSeating([]); setDrawingAnnounced(false);
+      { const saved = await api.getEntrySettings(); setEntryPlayerIds(saved ? saved.entryPlayerIds : []); setPlayerLimits(saved ? saved.playerLimits : {}); }
       updateTimer(prev => ({ ...prev, startAts: {} }));
       setTournamentPhase('entry'); setSheetRound(null);
       const latestArchives: TournamentArchive[] = await api.getArchives();
@@ -4899,7 +4925,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       const done = new Set<number>();
       latestArchives.forEach(a => { const n = archiveTournamentNo(a.name); if (n !== null) done.add(n); });
       let next = 1; while (done.has(next)) next++;
-      setTournamentNo(String(next));
+      setTournamentNo(String(FIXED_TOURNAMENT ? FIXED_TOURNAMENT.no : next));
       setActiveTab('tournament');
       alert(`「${name}」を過去大会に保存しました。\n今大会の進行をクリアしました（次は第${next}回）。`);
     } catch (err) {
@@ -4917,13 +4943,14 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     if (!window.confirm(`第${no}回はすでに過去大会に登録済みです。\n残っている今大会の進行データをクリアします。\n\n※通算ポイントは変更しません（過去大会に含まれているため）。`)) return;
     try {
       await api.clearCurrentTournament();
-      setSeating([]); setEntryPlayerIds([]); setPlayerLimits({}); setDrawingAnnounced(false);
+      setSeating([]); setDrawingAnnounced(false);
+      { const saved = await api.getEntrySettings(); setEntryPlayerIds(saved ? saved.entryPlayerIds : []); setPlayerLimits(saved ? saved.playerLimits : {}); }
       updateTimer(prev => ({ ...prev, startAts: {} }));
       setTournamentPhase('entry'); setSheetRound(null);
       const done = new Set<number>();
       archives.forEach(a => { const n = archiveTournamentNo(a.name); if (n !== null) done.add(n); });
       let next = 1; while (done.has(next)) next++;
-      setTournamentNo(String(next));
+      setTournamentNo(String(FIXED_TOURNAMENT ? FIXED_TOURNAMENT.no : next));
       setActiveTab('tournament');
       alert(`クリアしました（次は第${next}回）。`);
     } catch (err) {
@@ -5207,7 +5234,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
         });
         let next = 1;
         while (done.has(next)) next++;
-        setTournamentNo(String(next));
+        setTournamentNo(String(FIXED_TOURNAMENT ? FIXED_TOURNAMENT.no : next));
         archiveRoundTouched.current = false;
         setArchiveRoundNumber(String(next));
       } else {
@@ -9206,7 +9233,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                         {isAdmin ? (
                           <div className="flex items-center gap-1.5">
                             <span className="text-sm font-bold text-[#82786b]">第</span>
-                            <input type="number" min="1" inputMode="numeric" value={tournamentNo} onChange={e => handleChangeTournamentNo(e.target.value)} className="w-20 p-3 border rounded-lg text-lg font-bold text-center"/>
+                            <input type="number" min="1" inputMode="numeric" value={tournamentNo} readOnly={!!FIXED_TOURNAMENT} onChange={e => handleChangeTournamentNo(e.target.value)} className={`w-20 p-3 border rounded-lg text-lg font-bold text-center ${FIXED_TOURNAMENT ? 'bg-[#f3eee4] text-[#82786b]' : ''}`}/>
                             <span className="text-sm font-bold text-[#82786b]">回</span>
                           </div>
                         ) : (
@@ -9215,7 +9242,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                       </div>
                       <div className="w-full md:w-auto">
                         <label className="block text-sm font-bold text-[#625a4f] mb-2">回戦数</label>
-                        <input type="number" min="1" value={roundsCount} onChange={e => setRoundsCount(Number(e.target.value))} className="w-24 p-3 border rounded-lg text-lg font-bold text-center"/>
+                        <input type="number" min="1" value={roundsCount} readOnly={!!FIXED_TOURNAMENT} onChange={e => { if (!FIXED_TOURNAMENT) setRoundsCount(Number(e.target.value)); }} className={`w-24 p-3 border rounded-lg text-lg font-bold text-center ${FIXED_TOURNAMENT ? 'bg-[#f3eee4] text-[#82786b]' : ''}`}/>
                       </div>
                       <div className="flex-1"></div>
                       <button
