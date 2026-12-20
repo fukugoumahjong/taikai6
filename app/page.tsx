@@ -3984,7 +3984,11 @@ export default function Home() {
     }
 
     // ① 席順（東南西北）を全員できるだけ公平に ② 同じ相手となるべく同卓しない ③ 同卓数の分布の標準偏差を1に近づける、を最適化して卓組を作る
-    const plan = planSeating({ rounds: roundActive, specialIds, banPair: rainfId && tokuId ? [rainfId, tokuId] : null, history });
+    const countClash = (tbs: string[][][]) => tbs.reduce((n, round) => n + round.filter(t => t.filter(id => specialIds.has(id)).length >= 2).length, 0);
+    let plan = planSeating({ rounds: roundActive, specialIds, banPair: rainfId && tokuId ? [rainfId, tokuId] : null, history });
+    for (let retry = 0; retry < 4 && countClash(plan.tables) > 0; retry++) {
+      plan = planSeating({ rounds: roundActive, specialIds, banPair: rainfId && tokuId ? [rainfId, tokuId] : null, history });
+    }
     const generatedRounds: Round[] = plan.tables.map((tablesIds, r) => ({
       round: r + 1,
       tables: tablesIds.map((ids, t) => ({
@@ -4043,6 +4047,25 @@ export default function Home() {
   // 弾かれた選手は順位順に9位のところへ差し込む。
   // 「プロ」と「黒子」: この2種類の選手は、2人以上を同じ卓にしない
   const isSpecialName = (name: string) => isKuroko(name) || isPro(name);
+  // 卓組の点検: プロ・黒子が2人以上同卓の卓と、同じ2人が2回以上同卓している組を、回戦ごとに洗い出す
+  const auditSeating = (rounds: Round[]) => {
+    const proClashes: string[] = [];
+    const meet: Record<string, { names: [string, string]; rounds: number[] }> = {};
+    rounds.forEach(r => {
+      if (r.isPending) return;
+      r.tables.forEach(t => {
+        const sp = t.players.filter(pl => isSpecialName(pl.name));
+        if (sp.length >= 2) proClashes.push(`${r.round}回戦 ${t.tableNumber}卓: ${sp.map(pl => baseName(pl.name)).join('・')}`);
+        for (let a = 0; a < t.players.length; a++) for (let b = a + 1; b < t.players.length; b++) {
+          const x = t.players[a], y = t.players[b];
+          const key = x.playerId < y.playerId ? `${x.playerId}|${y.playerId}` : `${y.playerId}|${x.playerId}`;
+          (meet[key] ||= { names: [baseName(x.name), baseName(y.name)], rounds: [] }).rounds.push(r.round);
+        }
+      });
+    });
+    const repeats = Object.values(meet).filter(v => v.rounds.length >= 2).sort((a, b) => b.rounds.length - a.rounds.length);
+    return { proClashes, repeats };
+  };
   // 上位2卓（8位まで）に入れない選手: 黒子・プロ・出場試合数を限定された選手
   const isTopExcluded = (id: string, name: string) => isSpecialName(name) || isLimitedPlayer(id);
 
@@ -9107,6 +9130,22 @@ if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpe
               </div>
             )}
             {/* TEST-ONLY END */}
+            {isAdmin && seating.length > 0 && (() => {
+              const audit = auditSeating(seating);
+              const ng = audit.proClashes.length > 0;
+              return (
+                <details className={`rounded-xl border p-3 text-sm ${ng ? 'border-red-300 bg-red-50' : 'border-[#e7dfd1] bg-white'}`}>
+                  <summary className="cursor-pointer font-bold text-[#473f36]">
+                    🔍 卓組の点検　プロ・黒子の同卓: {ng ? `${audit.proClashes.length}卓あり` : 'なし'}　／　同じ2人の再同卓: {audit.repeats.length}組
+                  </summary>
+                  <div className="mt-2 space-y-2 text-xs text-[#625a4f]">
+                    {ng && <ul className="list-disc pl-5 text-red-700 font-bold">{audit.proClashes.map(c => <li key={c}>{c}</li>)}</ul>}
+                    {audit.repeats.length > 0 && <ul className="list-disc pl-5">{audit.repeats.slice(0, 15).map(r => <li key={r.names.join('/')}>{r.names[0]}・{r.names[1]}: {r.rounds.join('・')}回戦</li>)}</ul>}
+                    {!ng && audit.repeats.length === 0 && <p>問題は見つかりませんでした。</p>}
+                  </div>
+                </details>
+              );
+            })()}
               {!isAdmin && loggedInPlayerId && (
                 <div className="space-y-2">
                   <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-[#e7dfd1]" role="group" aria-label="表示の切り替え">
