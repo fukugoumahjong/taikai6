@@ -114,7 +114,7 @@ type Round = {
 
 // 出場試合数の限定。出場する回戦を個別に指定する（例: 1〜3回戦と7〜9回戦、2・5・8回戦 など、連続していなくてもよい）。
 // 今大会ごとに設定する。
-type PlayerLimit = { rounds: number[] };
+type PlayerLimit = { rounds: number[]; special?: boolean }; // special: 特別プロ（4〜6回戦だけ出場し、3回戦終了時の上位9名と1回ずつ同卓する）
 
 // 次の大会の参加選手の事前登録（今の大会が進行中・終了後でも、先に登録しておける）。
 // 保存先は、現在の大会（id='current'）とは別の行（id='next_entry'）なので、現在の大会をリセットしても消えない。
@@ -141,7 +141,7 @@ const normalizePlayerLimits = (raw: any): Record<string, PlayerLimit> => {
       for (let n = Math.floor(Number(v.from)); n <= Math.floor(Number(v.to)); n++) rounds.push(n);
     }
     rounds = Array.from(new Set(rounds)).sort((a, b) => a - b);
-    if (rounds.length > 0) out[id] = { rounds };
+    if (rounds.length > 0) out[id] = v.special === true ? { rounds, special: true } : { rounds };
   });
   return out;
 };
@@ -3214,6 +3214,13 @@ export default function Home() {
 
   // 出場試合数を限定されている選手か
   const isLimitedPlayer = (id: string) => !!playerLimits[id];
+  // 特別プロ: 1名だけ。4〜6回戦に出場し、3回戦までの順位上位9名と1回ずつ同卓する（卓組は3回戦終了後に自動で決まる）
+  const SPECIAL_PRO_ROUNDS = [4, 5, 6];
+  const specialProId = (Object.entries(playerLimits) as [string, PlayerLimit][]).find(([id, l]) => l.special && entryPlayerIds.includes(id))?.[0] ?? '';
+  const isSpecialProPartner = (id: string) => {
+    const nm = dbPlayers.find(p => p.id === id)?.name || '';
+    return id !== specialProId && !isKuroko(nm) && !isPro(nm) && SPECIAL_PRO_ROUNDS.every(rn => isAvailableInRound(id, rn));
+  };
   // 指定の回戦に出場できる選手か（限定されていなければ常に true）
   const isAvailableInRound = (id: string, roundNo: number) => {
     const l = playerLimits[id];
@@ -3867,6 +3874,18 @@ export default function Home() {
     setLimitRounds(playerLimits[id].rounds);
   };
 
+  // 特別プロを設定する（なしにするときは id を空にする）。4〜6回戦だけの出場限定として登録する
+  const handleSetSpecialPro = (id: string) => {
+    if (!isAdmin) return;
+    if (id && roundsCount < 6) { alert('特別プロは4〜6回戦に出場するため、回戦数を6以上にしてください。'); return; }
+    setPlayerLimits(prev => {
+      const next: Record<string, PlayerLimit> = {};
+      Object.entries(prev).forEach(([pid, l]) => { if (!l.special) next[pid] = l; });
+      if (id) next[id] = { rounds: [4, 5, 6], special: true };
+      return next;
+    });
+  };
+
   const handleRemoveLimit = (id: string) => {
     if (!isAdmin) return;
     setPlayerLimits(prev => {
@@ -3898,7 +3917,13 @@ export default function Home() {
         return;
       }
     }
-    // 各回戦で、卓を立てられるだけの人数（4名以上）が出場できるか確認
+    // 特別プロの設定の確認（4〜6回戦があること、同卓させる上位9名がそろうこと）
+ if (specialProId) {
+ if (roundsCount < 6) { alert('特別プロは4〜6回戦に出場するため、回戦数を6以上にしてください。'); return; }
+ const regular = entryPlayerIds.filter(isSpecialProPartner);
+ if (regular.length < 9) { alert(`特別プロと同卓する9名がそろいません。（黒子・プロ以外で、4〜6回戦に出場できる参加者が${regular.length}名）`); return; }
+ }
+ // 各回戦で、卓を立てられるだけの人数（4名以上）が出場できるか確認
     for (let rn = 1; rn <= roundsCount; rn++) {
       const cnt = entryPlayerIds.filter(id => isAvailableInRound(id, rn)).length;
       if (cnt < 4) {
@@ -3907,8 +3932,24 @@ export default function Home() {
       }
     }
 
+    // 抜け番が出る回戦があれば警告する（卓組は、抜け番が出ないように作るのが前提）
+    const sitOutWarn: string[] = [];
+    const proClashWarn: string[] = [];
+    for (let rn = 1; rn <= roundsCount; rn++) {
+      const avail = entryPlayerIds.filter(id => isAvailableInRound(id, rn));
+      if (avail.length % 4 !== 0) sitOutWarn.push(`${rn}回戦: ${avail.length}名が出場 → ${avail.length % 4}名が抜け番`);
+      // プロ・黒子は同じ卓に2人以上入れない。卓の数より多いと、避けられない
+      const specialRound = !!specialProId && SPECIAL_PRO_ROUNDS.includes(rn);
+      const otherTables = Math.floor((avail.length - (specialRound ? 4 : 0)) / 4);
+      const specialCnt = avail.filter(id => id !== specialProId && isSpecialName(dbPlayers.find(p => p.id === id)?.name || '')).length;
+      if (specialCnt > otherTables) proClashWarn.push(`${rn}回戦: プロ・黒子が${specialCnt}名、卓は${otherTables}卓`);
+    }
+    if (sitOutWarn.length > 0 && !window.confirm(`【警告】抜け番が出ます。\n\n${sitOutWarn.join('\n')}\n\n参加者や出場限定を見直すと、抜け番をなくせます。\nこのまま卓組を生成しますか？`)) return;
+    if (proClashWarn.length > 0 && !window.confirm(`【警告】プロ・黒子が同じ卓になる卓が避けられません。\n\n${proClashWarn.join('\n')}\n\nこのまま卓組を生成しますか？`)) return;
+
+
     // 通常生成する回戦数 (最後の2半荘は順位順で後決め。ただし最低1回戦は通常生成)
-    const normalCount = Math.max(1, roundsCount - 2);
+    const normalCount = specialProId ? 3 : Math.max(1, roundsCount - 2);
     const pendingCount = Math.max(0, roundsCount - normalCount);
     
     // プロ・黒子（この2種類は、2人以上を同卓にしない）
@@ -4043,7 +4084,7 @@ export default function Home() {
     return [...top8, ...displacedKuroko, ...rest];
   };
 
-  const buildRankedOrder = (data: Round[], beforeIdx: number, roundNo?: number) => {
+  const buildRankedOrder = (data: Round[], beforeIdx: number, roundNo?: number, applyRule = true) => {
     // roundNo を指定した場合は、その回戦に出場できる選手のみを順位付けの対象にする
     const rankTargetIds = roundNo ? entryPlayerIds.filter(id => isAvailableInRound(id, roundNo)) : entryPlayerIds;
     const stats: Record<string, { point: number; games: number }> = {};
@@ -4071,11 +4112,77 @@ export default function Home() {
       };
     });
     list.sort((a, b) => (b.point - a.point) || (b.total - a.total) || a.name.localeCompare(b.name));
-    return applyKurokoRule(list);
+    return applyRule ? applyKurokoRule(list) : list;
   };
 
-  const resolvePendingRound = (data: Round[], idx: number): Round => {
-    const target = data[idx];
+  // 特別プロの回戦（4〜6回戦）。3回戦までの順位上位9名が、3人ずつ3回に分かれて1回ずつ特別プロと同卓する。
+// どの3人にするかは、①これまでに同卓した人どうしをなるべく避ける ②順位の高い人と低い人が偏らないようにする、で決める。
+const resolveSpecialProRound = (data: Round[], idx: number): Round => {
+const target = data[idx];
+const winds = ['東', '南', '西', '北'];
+// 3回戦終了時点の順位（今大会ポイント→今季通算→名前）。黒子・出場限定・特別プロは対象外
+const top9 = buildRankedOrder(data, 3, 3, false).filter(p => isSpecialProPartner(p.id)).slice(0, 9);
+const rankOf: Record<string, number> = {}; top9.forEach((p, i) => { rankOf[p.id] = i + 1; });
+// すでに特別プロと同卓した人（前の回戦の実際の卓から読み取る）
+const seated = new Set<string>();
+data.forEach((r, i) => { if (i >= idx || !SPECIAL_PRO_ROUNDS.includes(r.round)) return; const t = r.tables.find(tb => tb.players.some(pl => pl.playerId === specialProId)); t?.players.forEach(pl => { if (pl.playerId !== specialProId) seated.add(pl.playerId); }); });
+const remaining = top9.filter(p => !seated.has(p.id));
+const groupsLeft = Math.max(1, SPECIAL_PRO_ROUNDS.filter(rn => rn >= target.round).length);
+// 同卓した回数（今までの全回戦）
+const met: Record<string, number> = {};
+data.forEach((r, i) => { if (i >= idx) return; r.tables.forEach(t => { const ids = t.players.map(pl => pl.playerId); ids.forEach(a => ids.forEach(b => { if (a < b) met[a + '|' + b] = (met[a + '|' + b] || 0) + 1; })); }); });
+const pairMet = (a: string, b: string) => met[a < b ? a + '|' + b : b + '|' + a] || 0;
+// 残りの人を、3人ずつの組に分ける全ての方法から、一番よいものを選ぶ（最大でも280通り）
+let best: string[][] | null = null; let bestCost = Infinity;
+const ids = remaining.map(p => p.id);
+const avg = ids.length > 0 ? ids.reduce((n, id) => n + rankOf[id], 0) / groupsLeft / 3 : 0;
+const search = (pool: string[], acc: string[][]) => {
+if (pool.length === 0) {
+let cost = 0;
+acc.forEach(g => { for (let a = 0; a < 3; a++) for (let b = a + 1; b < 3; b++) cost += pairMet(g[a], g[b]) * 1000; cost += Math.pow(g.reduce((n, id) => n + rankOf[id], 0) / 3 - avg, 2); });
+if (cost < bestCost - 1e-9) { bestCost = cost; best = acc.map(g => [...g]); }
+return;
+}
+const [first, ...rest] = pool;
+for (let a = 0; a < rest.length; a++) for (let b = a + 1; b < rest.length; b++) {
+const g = [first, rest[a], rest[b]];
+search(rest.filter((_, k) => k !== a && k !== b), [...acc, g]);
+}
+};
+if (ids.length === groupsLeft * 3) search(ids, []);
+// 人数が合わないとき（途中で手直しがあった場合など）は、順位の高い順に3人を選ぶ
+const group: string[] = ((best as string[][] | null)?.[0]) ?? ids.slice(0, 3);
+const proIdx = (target.round - SPECIAL_PRO_ROUNDS[0]) % 4;
+const groupSorted = [...group].sort((a, b) => (rankOf[a] ?? 99) - (rankOf[b] ?? 99));
+const others = target.mode === 'rankBottomFirst' ? [...groupSorted].reverse() : groupSorted;
+const proSeats = [...others]; proSeats.splice(proIdx, 0, specialProId);
+const proTable: Table = {
+tableNumber: 0, isCalculated: false, isSubmitted: false,
+players: proSeats.map((id, i) => ({ playerId: id, wind: winds[i], name: dbPlayers.find(p => p.id === id)?.name || '不明', score: 300, point: 0.0, chonbo: 0 })),
+};
+// 残りの人で、ほかの卓を作る（今までの順位順の卓組と同じ決め方）。人数が余る場合は、順位の低い人が抜け番
+const ordered = buildRankedOrder(data, idx, target.round).filter(p => p.id !== specialProId && !group.includes(p.id));
+const numTables = Math.floor(ordered.length / 4);
+const active = ordered.slice(0, numTables * 4);
+const sitOut = ordered.slice(numTables * 4);
+const topTables = Math.min(2, numTables);
+const groups: typeof active[] = [];
+for (let t = 0; t < topTables; t++) groups.push(active.slice(t * 4, t * 4 + 4));
+if (numTables > topTables) groups.push(...arrangeLowerTables(active.slice(topTables * 4), numTables - topTables));
+const tables: Table[] = [];
+for (let t = 0; t < numTables; t++) {
+const g = groups[t];
+const seatOrder = target.mode === 'rankBottomFirst' ? [...g].reverse() : g;
+tables.push({ tableNumber: t + 1, isCalculated: false, isSubmitted: false, players: seatOrder.map((x, i) => ({ playerId: x.id, wind: winds[i], name: x.name, score: 300, point: 0.0, chonbo: 0 })) });
+}
+// 特別プロの卓は最後の卓番号にする（1卓は最終戦の「最終卓」の表示に使われるため）
+tables.push({ ...proTable, tableNumber: numTables + 1 });
+return { ...target, tables, isPending: false, sitOutIds: sitOut.map(x => x.id) };
+};
+
+const resolvePendingRound = (data: Round[], idx: number): Round => {
+const target = data[idx];
+if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpecialProRound(data, idx);
     const ordered = buildRankedOrder(data, idx, target.round);
     const numTables = Math.floor(ordered.length / 4);
     const active = ordered.slice(0, numTables * 4);
@@ -4276,6 +4383,48 @@ export default function Home() {
     setSeating(updated);
   };
 
+  const calcTableInPlace = (table: Table): string | null => {
+    const sum = table.players.reduce((acc, p) => acc + (p.score || 0), 0);
+    const diff = 1200 - sum;
+    
+    if (diff < 0) { return '得点の合計が120,000点を超えています。'; }
+    if (diff % 10 !== 0) { return '不足分が1,000点単位ではありません。'; }
+
+    const sorted = table.players.map((p, index) => ({ score: p.score, index })).sort((a, b) => b.score - a.score);
+    
+    const topScore = sorted[0].score;
+    const topTiedCount = sorted.filter(p => p.score === topScore).length;
+    
+    let i = 0;
+    while (i < sorted.length) {
+      let j = i;
+      while (j < sorted.length && sorted[j].score === sorted[i].score) j++;
+      
+      const tieCount = j - i;
+      let umaSum = 0;
+      for (let k = i; k < j; k++) umaSum += rule.uma[k];
+      const splitUma = umaSum / tieCount;
+
+      for (let k = i; k < j; k++) {
+        const item = sorted[k];
+        let pt = (item.score - rule.returnPoint) / 10;
+        pt += splitUma;
+        
+        // 供託・不足分(diff)をトップ(同点トップなら等分)に加算
+        if (item.score === topScore) pt += (diff / 10) / topTiedCount;
+
+        // チョンボ罰符 (順位点計算のあとに減算)
+        pt -= CHONBO_PENALTY * (table.players[item.index].chonbo || 0);
+        
+        table.players[item.index].point = Math.round(pt * 10) / 10;
+      }
+      i = j;
+    }
+
+    table.isCalculated = true;
+    return null;
+  };
+
   const calculateTablePoints = (rIdx: number, tIdx: number) => {
     if (!canEditTable(seating[rIdx].tables[tIdx])) return;
     const updated = [...seating];
@@ -4326,6 +4475,38 @@ export default function Home() {
   // ----------------------------------------
   // 送信・取消の処理中は同じ卓を再度処理しない（連打・二重タップによる二重加算を防ぐ）
   const submittingTables = useRef<Set<string>>(new Set());
+
+  // TEST-ONLY START（テスト用。大会前に、この START〜END の間を丸ごと削除する）
+  const handleTestFillRound = async () => {
+    if (!isAdmin || tournamentPhase !== 'playing') return;
+    const rIdx = seating.findIndex(r => !r.isPending && r.tables.length > 0 && !r.tables.every(t => t.isSubmitted));
+    if (rIdx < 0) { alert('入力できる回戦がありません。'); return; }
+    if (!window.confirm(`【テスト用】${seating[rIdx].round}回戦の全卓に、ランダムな得点を入れて送信します。\n通算成績にも加算されます（大会のリセットで取り消されます）。`)) return;
+    const updated = [...seating];
+    try {
+      for (const table of updated[rIdx].tables) {
+        if (table.isSubmitted) continue;
+        const sc = [300, 300, 300, 300]; // 合計12万点のまま、点棒をランダムに動かす
+        for (let k = 0; k < 8; k++) {
+          const a = Math.floor(Math.random() * 4); const b = (a + 1 + Math.floor(Math.random() * 3)) % 4; const amt = 5 + Math.floor(Math.random() * 56);
+          sc[a] -= amt; sc[b] += amt;
+        }
+        table.players.forEach((pl, i) => { pl.score = sc[i]; pl.chonbo = 0; });
+        const err = calcTableInPlace(table);
+        if (err) { alert(err); return; }
+        await api.updatePlayersScores(table.players.map(pl => ({ id: pl.playerId, pointDelta: pl.point })));
+        table.isSubmitted = true;
+      }
+    } catch (err) {
+      console.error(err);
+      alert('テスト入力の途中でエラーが出ました。通算成績が途中まで加算されている可能性があるので、「大会をリセット」してやり直してください。');
+    } finally {
+      setSeating([...updated]);
+      try { const pl = await api.getPlayers(); if (pl.length > 0) setDbPlayers(pl); } catch { /* 表示の更新だけ */ }
+    }
+  };
+  // TEST-ONLY END
+
 
   const handleSubmitTable = async (rIdx: number, tIdx: number) => {
     const table = seating[rIdx].tables[tIdx];
@@ -4472,9 +4653,11 @@ export default function Home() {
           alert('通算成績の取り消し中にエラーが発生しました。処理を中断します。コンソールを確認してください。');
           return;
         }
-        setSeating([]); setEntryPlayerIds([]); setPlayerLimits({}); setDrawingAnnounced(false); updateTimer(prev => ({ ...prev, startAts: {} })); setTournamentPhase('entry'); setActiveTab('tournament');
+        // 先にサーバー上の大会データを消してから画面の状態を戻す（順序が逆だと、自動保存の直後に消されてしまう）
         await api.clearCurrentTournament();
-        alert('大会状況をリセットしました。（送信済みだった分の通算成績も取り消し済みです）');
+        // 参加者の選択と出場限定（特別プロを含む）は、リセットしても残す。次の大会の準備で、また選び直さなくて済むようにするため
+        setSeating([]); setDrawingAnnounced(false); updateTimer(prev => ({ ...prev, startAts: {} })); setTournamentPhase('entry'); setActiveTab('tournament');
+        alert('大会状況をリセットしました。（送信済みだった分の通算成績も取り消し済みです）\n参加者の選択と出場限定の設定は残してあります。');
       }
     }, 100);
   };
@@ -8859,6 +9042,17 @@ export default function Home() {
                           ))}
                         </div>
                       )}
+              <div className="mt-4 border-t border-amber-200 pt-3">
+                <p className="text-sm font-black text-[#625a4f] mb-1">🌟 特別プロ（4〜6回戦だけ出場）</p>
+                <select value={specialProId} onChange={e => handleSetSpecialPro(e.target.value)}
+                  className="border border-[#d4c9b7] rounded-lg bg-white px-3 py-2 text-sm font-bold min-h-[44px]">
+                  <option value="">なし</option>
+                  {entryPlayerIds.map(id => <option key={id} value={id}>{proMarkedName(dbPlayers.find(p => p.id === id)?.name || '不明')}</option>)}
+                </select>
+                <p className="text-[10px] text-[#a99d8c] mt-1.5 leading-relaxed">
+                  ※ 卓組は3回戦までが先に決まります。4〜6回戦は、3回戦終了後に、その時点の順位の上位9名が3人ずつ1回ずつ特別プロと同卓します（同卓した人どうしの重なりと順位の偏りを避けて自動で決めます）。特別プロは今大会成績の順位には載りません。
+                </p>
+              </div>
                     </div>
 
                     <div className="flex flex-col md:flex-row gap-6 items-end border-t pt-6">
@@ -8905,6 +9099,14 @@ export default function Home() {
 
             {(tournamentPhase === 'playing' || (tournamentPhase === 'drawing' && isAdmin)) && (
               <div className="space-y-6">
+            {/* TEST-ONLY START（テスト用。大会前に、この START〜END の間を丸ごと削除する） */}
+            {isAdmin && tournamentPhase === 'playing' && (
+              <div className="rounded-xl border-2 border-dashed border-red-400 bg-red-50 p-3">
+                <p className="text-xs font-black text-red-700 mb-2">🧪 テスト用（本番では使わない・大会前に削除します）</p>
+                <button onClick={handleTestFillRound} className="w-full min-h-[44px] rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-black">ランダムな結果を入れる（次の回戦の全卓）</button>
+              </div>
+            )}
+            {/* TEST-ONLY END */}
               {!isAdmin && loggedInPlayerId && (
                 <div className="space-y-2">
                   <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-[#e7dfd1]" role="group" aria-label="表示の切り替え">
@@ -9160,7 +9362,7 @@ export default function Home() {
                                   const done = table.isSubmitted || table.isCalculated;
                                   return (
                                     <div key={table.tableNumber} className={`rounded-lg border px-1.5 py-1 min-w-0 ${isFinalTable(r, table) ? 'border-amber-400 bg-amber-50' : 'border-[#e7dfd1] bg-white'}`}>
-                                      <p className="text-[11px] font-black text-[#2d2721] truncate">{isFinalTable(r, table) && '👑 '}{tableName(table.tableNumber)}{!table.isSubmitted && <span className="font-bold text-[#a99d8c]">（対局中）</span>}</p>
+                                      <p className="text-[11px] font-black text-[#2d2721] truncate">{isFinalTable(r, table) && '👑 '}{isAdmin && specialProId && table.players.some(pl => pl.playerId === specialProId) && '🌟 '}{tableName(table.tableNumber)}{!table.isSubmitted && <span className="font-bold text-[#a99d8c]">（対局中）</span>}</p>
                                       {getTableRankList(table).map(p => (
                                         <div key={p.playerId} className="flex items-center justify-between gap-1 text-xs leading-5">
                                           <span className="truncate min-w-0 text-[#473f36]">{p.name}</span>
