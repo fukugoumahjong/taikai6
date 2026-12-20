@@ -2833,6 +2833,9 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
   return g;
 }
 
+// 大会リセットの世代。リセットのたびに新しい値になり、これより古い世代の画面（リセット前の内容を開いたままの端末）からの保存は受け付けない
+let currentResetEpoch = 0;
+
 let currentCache: { stamp: string; json: string } | null = null;
 
 // 参加者の選択と出場限定（特別プロを含む）の控え。大会のリセット・過去大会への登録で大会データが消えても、ここから自動で戻す
@@ -3010,6 +3013,13 @@ const api = {
   },
 
   saveCurrentTournament: async (tournamentData: any): Promise<boolean> => {
+    // リセット後に、古い画面（リセット前の内容のまま）が大会データを書き戻してしまうのを防ぐ
+    if (Array.isArray(tournamentData?.seating) && tournamentData.seating.length > 0) {
+      try {
+        const { data: eh } = await supabase.from('tournaments').select('e:data->>resetEpoch').eq('id', 'current').maybeSingle();
+        if ((Number((eh as any)?.e) || 0) > currentResetEpoch) return true;
+      } catch { /* 確認できなければ通常どおり保存 */ }
+    }
     // すでに過去大会として登録済みの大会の進行データは保存しない。
     // （アーカイブ後に、古い画面を開いたままの端末が、クリアしたはずのデータを書き戻してしまうのを防ぐ）
     try {
@@ -3029,7 +3039,7 @@ const api = {
       .from('tournaments')
       .upsert({
         id: 'current',
-        data: tournamentData,
+        data: { ...tournamentData, resetEpoch: currentResetEpoch },
         updated_at: new Date().toISOString(),
       });
     if (error) { console.error('大会状態保存エラー:', error); return false; }
@@ -3392,6 +3402,7 @@ export default function Home() {
   // 大会状態（DB上のデータ）を画面の state に反映する
   const applyTournamentData = (current: any) => {
     if (!current) return;
+    currentResetEpoch = Math.max(currentResetEpoch, Number(current.resetEpoch) || 0);
     if (current.tournamentPhase) setTournamentPhase(current.tournamentPhase);
     if (current.entryPlayerIds) setEntryPlayerIds(current.entryPlayerIds);
     if (current.roundsCount) setRoundsCount(current.roundsCount);
@@ -4549,7 +4560,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     setSeating(updated);
   };
 
-  const calcTableInPlace = (table: Table): string | null => {
+    const calcTableInPlace = (table: Table): string | null => {
     const sum = table.players.reduce((acc, p) => acc + (p.score || 0), 0);
     const diff = 1200 - sum;
     
@@ -4642,6 +4653,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   // 送信・取消の処理中は同じ卓を再度処理しない（連打・二重タップによる二重加算を防ぐ）
   const submittingTables = useRef<Set<string>>(new Set());
 
+
   // TEST-ONLY START（テスト用。大会前に、この START〜END の間を丸ごと削除する）
   const handleTestFillRound = async () => {
     if (!isAdmin || tournamentPhase !== 'playing') return;
@@ -4672,6 +4684,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     }
   };
   // TEST-ONLY END
+
 
 
   const handleSubmitTable = async (rIdx: number, tIdx: number) => {
@@ -4848,7 +4861,10 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
           return;
         }
         // 先にサーバー上の大会データを消してから画面の状態を戻す（順序が逆だと、自動保存の直後に消されてしまう）
-        await api.clearCurrentTournament();
+        // 行を消すのではなく、空の状態を新しい世代で保存する（行を消すだけだと、古い画面が書き戻して、再読み込みで元に戻ってしまうため）
+      currentResetEpoch = Date.now();
+      const clearedOk = await api.saveCurrentTournament({ tournamentPhase: 'entry', entryPlayerIds, roundsCount, seating: [], playerLimits, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced: false });
+      if (!clearedOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
         // 参加者の選択と出場限定（特別プロを含む）は、リセットしても残す。次の大会の準備で、また選び直さなくて済むようにするため
         setSeating([]); setDrawingAnnounced(false); updateTimer(prev => ({ ...prev, startAts: {} })); setTournamentPhase('entry'); setActiveTab('tournament');
         alert('大会状況をリセットしました。（送信済みだった分の通算成績も取り消し済みです）\n参加者の選択と出場限定の設定は残してあります。');
@@ -5399,7 +5415,6 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   const csGrantedCount = totalRankingPlayers.filter(p => hasChampionshipRight(p)).length;
   const csOpenSlots = Math.max(0, CS_BORDER_COUNT - csGrantedCount);
   const csCandidateIds = totalRankingPlayers.filter(p => !hasChampionshipRight(p) && isChampionshipCandidate(p)).map(p => p.id);
-  const csBorderPlayerId: string | null = csOpenSlots > 0 && csCandidateIds.length >= csOpenSlots ? csCandidateIds[csOpenSlots - 1] : null;
 
   // 今大会成績: 黒子の表示/非表示を選択可能 (デフォルト非表示)
   const currentRankingAll = entryPlayerIds
@@ -8106,7 +8121,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
               )}
             </div>
             {isAdmin && totalMismatches.length > 0 && (
-              <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+              <div className="mb-4 p-3 rounded-lg bg-red-50 text-xs text-red-800">
                 <div className="font-bold mb-1">⚠️ 今季ポイントが大会成績の合計とズレている選手がいます（{totalMismatches.length}名）</div>
                 <ul className="mb-2 space-y-0.5">
                   {totalMismatches.map(x => (
@@ -8245,13 +8260,6 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                           </tr>
                         )}
 
-                        {csBorderPlayerId === p.id && (
-                          <tr aria-hidden="true">
-                            <td colSpan={colSpan} className="p-0">
-                              <div className="h-0 border-t-[3px] border-dashed border-[#c8361e]" />
-                            </td>
-                          </tr>
-                        )}
                       </React.Fragment>
                     );
                   })}
@@ -9338,7 +9346,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
               {!isAdmin && !loggedInPlayerId && (
                 <p className="text-sm font-bold text-[#82786b]">選手ログインすると、自分の卓だけが表示されます。</p>
               )}
-                {(isAdmin || !loggedInPlayerId) && (
+                {isAdmin && (
                 <div className="bg-[#fdf1ed] border border-[#fbddd3] p-4 rounded-xl">
                   <div className="flex justify-between items-center gap-4">
                     <div>
