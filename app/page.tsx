@@ -107,7 +107,7 @@ type Round = {
   // 'normal'          : 大会開始時にローテーションで自動生成
   // 'rankTopFirst'    : 順位順(1234/5678)・卓内上位から東南西北  (最後から2つ目)
   // 'rankBottomFirst' : 順位順(1234/5678)・卓内下位から東南西北  (最終戦)
-  mode?: 'normal' | 'rankTopFirst' | 'rankBottomFirst';
+  mode?: 'normal' | 'planned' | 'rankTopFirst' | 'rankBottomFirst'; // planned: 順位に関係なく、直前の回戦までの同卓を避けて抽選する（特別プロがいる大会の、後決めの回戦）
   isPending?: boolean;  // 卓組がまだ決定していない
   sitOutIds?: string[]; // 抜け番
 };
@@ -2760,6 +2760,77 @@ const clearConfirmedSubmits = (rounds: Round[], tournamentNo: any) => {
   writePendingSubmits(pend);
 };
 
+// 1回戦ぶんの卓分け（順位に関係なく抽選）。これまでに同卓した組をなるべく避け、プロ・黒子は1卓に1人までにする。
+// ids は4の倍数の人数。met は「2人がこれまでに同卓した回数」。
+function planOneRound(ids: string[], met: Record<string, number>, special: Set<string>, tries = 400): string[][] {
+  const n = Math.floor(ids.length / 4);
+  if (n === 0) return [];
+  const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const tableCost = (t: string[]) => {
+    let c = 0;
+    for (let a = 0; a < t.length; a++) for (let b = a + 1; b < t.length; b++) { const m = met[pairKey(t[a], t[b])] || 0; c += m * m * 100; }
+    const sp = t.filter(x => special.has(x)).length;
+    if (sp > 1) c += 100000 * (sp - 1);
+    return c;
+  };
+  let best: string[][] = []; let bestCost = Infinity;
+  for (let k = 0; k < tries && bestCost > 0; k++) {
+    const arr = [...ids].sort(() => Math.random() - 0.5);
+    const tables = Array.from({ length: n }, (_, i) => arr.slice(i * 4, i * 4 + 4));
+    const costs = tables.map(tableCost);
+    let total = costs.reduce((x, y) => x + y, 0);
+    for (let it = 0; it < 6000 && total > 0 && n > 1; it++) {
+      const a = Math.floor(Math.random() * n); let b = Math.floor(Math.random() * (n - 1)); if (b >= a) b++;
+      const i = Math.floor(Math.random() * 4); const j = Math.floor(Math.random() * 4);
+      const ta = [...tables[a]]; const tb = [...tables[b]];
+      [ta[i], tb[j]] = [tb[j], ta[i]];
+      const ca = tableCost(ta); const cb = tableCost(tb);
+      const d = ca + cb - costs[a] - costs[b];
+      if (d <= 0) { tables[a] = ta; tables[b] = tb; costs[a] = ca; costs[b] = cb; total += d; }
+    }
+    if (total < bestCost) { bestCost = total; best = tables.map(t => [...t]); }
+  }
+  return best;
+}
+
+// 卓の4人に、風（東南西北）を割り当てる。今までに同じ風が多い人には、別の風が回るようにする
+const WIND_PERMS: number[][] = (() => {
+  const out: number[][] = [];
+  const rec = (cur: number[], rest: number[]) => { if (rest.length === 0) { out.push(cur); return; } rest.forEach((x, i) => rec([...cur, x], rest.filter((_, k) => k !== i))); };
+  rec([], [0, 1, 2, 3]);
+  return out;
+})();
+function orderByWinds(table: string[], windCount: Record<string, number[]>): string[] {
+  let best: number[] = WIND_PERMS[0]; let bestCost = Infinity;
+  [...WIND_PERMS].sort(() => Math.random() - 0.5).forEach(perm => {
+    const c = table.reduce((n, id, i) => { const k = (windCount[id] || [0, 0, 0, 0])[perm[i]]; return n + k * k; }, 0);
+    if (c < bestCost) { bestCost = c; best = perm; }
+  });
+  const out: string[] = new Array(4);
+  table.forEach((id, i) => { out[best[i]] = id; });
+  return out;
+}
+
+// プロ・黒子が同じ卓に2人以上いる場合、下位のほうを、順位が一番近い「プロ・黒子のいない卓」の選手と入れ替える（先頭 skipFirst 卓には動かさない）
+function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) => boolean, rankIdx: (x: T) => number, skipFirst = 0): T[][] {
+  const g = groups.map(t => [...t]);
+  for (let guard = 0; guard < 60; guard++) {
+    const bad = g.findIndex(t => t.filter(isSp).length > 1);
+    if (bad < 0) break;
+    const mover = g[bad].filter(isSp).sort((a, b) => rankIdx(b) - rankIdx(a))[0];
+    let bestT = -1; let bestSwap: T | null = null; let bestDist = Infinity;
+    g.forEach((t, ti) => {
+      if (ti === bad || ti < skipFirst || t.some(isSp)) return;
+      t.forEach(cand => { const d = Math.abs(rankIdx(cand) - rankIdx(mover)); if (d < bestDist) { bestDist = d; bestT = ti; bestSwap = cand; } });
+    });
+    if (bestT < 0 || !bestSwap) break;
+    const swapWith = bestSwap as T;
+    g[bad] = g[bad].map(x => (x.id === mover.id ? swapWith : x));
+    g[bestT] = g[bestT].map(x => (x.id === swapWith.id ? mover : x));
+  }
+  return g;
+}
+
 let currentCache: { stamp: string; json: string } | null = null;
 
 const api = {
@@ -4010,7 +4081,7 @@ export default function Home() {
       generatedRounds.push({
         round: roundNo,
         tables: [],
-        mode: isFinal ? 'rankBottomFirst' : 'rankTopFirst',
+        mode: specialProId && roundNo <= roundsCount - 2 ? 'planned' : isFinal ? 'rankBottomFirst' : 'rankTopFirst',
         isPending: true,
         sitOutIds: [],
       });
@@ -4138,6 +4209,42 @@ export default function Home() {
     return applyRule ? applyKurokoRule(list) : list;
   };
 
+  // 順位に関係なく抽選する回戦。これまでの回戦で同卓した人どうし・同じ風・抜け番が偏らないようにする。
+  // excluded は、この抽選に含めない人（特別プロの卓に座る人）
+  const planRoundTables = (data: Round[], idx: number, excluded: Set<string>): { groups: string[][]; sitOut: string[]; windCount: Record<string, number[]> } => {
+    const target = data[idx];
+    const winds = ['東', '南', '西', '北'];
+    const met: Record<string, number> = {};
+    const windCount: Record<string, number[]> = {};
+    const sitCount: Record<string, number> = {};
+    data.forEach((r, i) => {
+      if (i >= idx || r.isPending) return;
+      (r.sitOutIds || []).forEach(id => { sitCount[id] = (sitCount[id] || 0) + 1; });
+      r.tables.forEach(t => {
+        const ids = t.players.map(pl => pl.playerId);
+        for (let a = 0; a < ids.length; a++) for (let b = a + 1; b < ids.length; b++) { const k = ids[a] < ids[b] ? `${ids[a]}|${ids[b]}` : `${ids[b]}|${ids[a]}`; met[k] = (met[k] || 0) + 1; }
+        t.players.forEach(pl => { const w = winds.indexOf(pl.wind); if (w >= 0) { (windCount[pl.playerId] ||= [0, 0, 0, 0])[w] += 1; } });
+      });
+    });
+    const cand = entryPlayerIds.filter(id => isAvailableInRound(id, target.round) && !excluded.has(id));
+    // 人数が4で割り切れないときだけ抜け番が出る。今までの抜け番が少ない人を優先して抜け番にする（同じ回数ならランダム）
+    const shuffled = [...cand].sort(() => Math.random() - 0.5).sort((a, b) => (sitCount[a] || 0) - (sitCount[b] || 0));
+    const sitOut = shuffled.slice(0, cand.length % 4);
+    const active = cand.filter(id => !sitOut.includes(id));
+    const special = new Set(active.filter(id => isSpecialName(dbPlayers.find(p => p.id === id)?.name || '')));
+    const groups = planOneRound(active, met, special).map(t => orderByWinds(t, windCount));
+    return { groups, sitOut, windCount };
+  };
+  const idsToTable = (ids: string[], tableNumber: number): Table => ({
+    tableNumber, isCalculated: false, isSubmitted: false,
+    players: ids.map((id, i) => ({ playerId: id, wind: ['東', '南', '西', '北'][i], name: dbPlayers.find(p => p.id === id)?.name || '不明', score: 300, point: 0.0, chonbo: 0 })),
+  });
+  // 特別プロがいない大会の「抽選」の回戦
+  const resolvePlannedRound = (data: Round[], idx: number): Round => {
+    const { groups, sitOut } = planRoundTables(data, idx, new Set());
+    return { ...data[idx], tables: groups.map((ids, t) => idsToTable(ids, t + 1)), isPending: false, sitOutIds: sitOut };
+  };
+
   // 特別プロの回戦（4〜6回戦）。3回戦までの順位上位9名が、3人ずつ3回に分かれて1回ずつ特別プロと同卓する。
 // どの3人にするかは、①これまでに同卓した人どうしをなるべく避ける ②順位の高い人と低い人が偏らないようにする、で決める。
 const resolveSpecialProRound = (data: Round[], idx: number): Round => {
@@ -4183,29 +4290,39 @@ const proTable: Table = {
 tableNumber: 0, isCalculated: false, isSubmitted: false,
 players: proSeats.map((id, i) => ({ playerId: id, wind: winds[i], name: dbPlayers.find(p => p.id === id)?.name || '不明', score: 300, point: 0.0, chonbo: 0 })),
 };
-// 残りの人で、ほかの卓を作る（今までの順位順の卓組と同じ決め方）。人数が余る場合は、順位の低い人が抜け番
-const ordered = buildRankedOrder(data, idx, target.round).filter(p => p.id !== specialProId && !group.includes(p.id));
-const numTables = Math.floor(ordered.length / 4);
-const active = ordered.slice(0, numTables * 4);
-const sitOut = ordered.slice(numTables * 4);
-const topTables = Math.min(2, numTables);
-const groups: typeof active[] = [];
-for (let t = 0; t < topTables; t++) groups.push(active.slice(t * 4, t * 4 + 4));
-if (numTables > topTables) groups.push(...arrangeLowerTables(active.slice(topTables * 4), numTables - topTables));
-const tables: Table[] = [];
-for (let t = 0; t < numTables; t++) {
-const g = groups[t];
-const seatOrder = target.mode === 'rankBottomFirst' ? [...g].reverse() : g;
-tables.push({ tableNumber: t + 1, isCalculated: false, isSubmitted: false, players: seatOrder.map((x, i) => ({ playerId: x.id, wind: winds[i], name: x.name, score: 300, point: 0.0, chonbo: 0 })) });
-}
-// 特別プロの卓は最後の卓番号にする（1卓は最終戦の「最終卓」の表示に使われるため）
-tables.push({ ...proTable, tableNumber: numTables + 1 });
-return { ...target, tables, isPending: false, sitOutIds: sitOut.map(x => x.id) };
-};
+  // 特別プロの卓以外
+  let tables: Table[]; let sitOutIds: string[];
+  if (target.mode === 'planned') {
+    // 順位に関係なく抽選（1〜3回戦と同じ考え方）
+    const planned = planRoundTables(data, idx, new Set([specialProId, ...group]));
+    tables = planned.groups.map((ids, t) => idsToTable(ids, t + 1));
+    sitOutIds = planned.sitOut;
+  } else {
+    // 順位順の回戦（最後の2回戦）。特別プロと同卓する3人を除いた順位で、上位2卓は順位どおり
+    const ordered = applyKurokoRule(buildRankedOrder(data, idx, target.round, false).filter(p => p.id !== specialProId && !group.includes(p.id)));
+    const numTables = Math.floor(ordered.length / 4);
+    const active = ordered.slice(0, numTables * 4);
+    const topTables = Math.min(2, numTables);
+    let groups: typeof active[] = [];
+    for (let t = 0; t < topTables; t++) groups.push(active.slice(t * 4, t * 4 + 4));
+    if (numTables > topTables) groups.push(...arrangeLowerTables(active.slice(topTables * 4), numTables - topTables));
+    const rankIdx = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
+    groups = separateSpecials(groups, x => isSpecialName(x.name), x => rankIdx.get(x.id) ?? 0, topTables);
+    tables = groups.map((g, t) => {
+      const seatOrder = target.mode === 'rankBottomFirst' ? [...g].reverse() : g;
+      return { tableNumber: t + 1, isCalculated: false, isSubmitted: false, players: seatOrder.map((x, i) => ({ playerId: x.id, wind: winds[i], name: x.name, score: 300, point: 0.0, chonbo: 0 })) };
+    });
+    sitOutIds = ordered.slice(numTables * 4).map(x => x.id);
+  }
+  // 特別プロの卓は最後の卓番号にする（1卓は最終戦の「最終卓」の表示に使われるため）
+  tables.push({ ...proTable, tableNumber: tables.length + 1 });
+  return { ...target, tables, isPending: false, sitOutIds };
+  };
 
 const resolvePendingRound = (data: Round[], idx: number): Round => {
 const target = data[idx];
 if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpecialProRound(data, idx);
+  if (target.mode === 'planned') return resolvePlannedRound(data, idx);
     const ordered = buildRankedOrder(data, idx, target.round);
     const numTables = Math.floor(ordered.length / 4);
     const active = ordered.slice(0, numTables * 4);
@@ -4214,10 +4331,11 @@ if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpe
 
     // 上位2卓は順位どおり（黒子・プロ・限定選手は入らない）。残りは、プロ・黒子が同卓しないことを優先して振り分ける
     const topTables = Math.min(2, numTables);
-    const groups: typeof active[] = [];
+    let groups: typeof active[] = [];
     for (let t = 0; t < topTables; t++) groups.push(active.slice(t * 4, t * 4 + 4));
     if (numTables > topTables) groups.push(...arrangeLowerTables(active.slice(topTables * 4), numTables - topTables));
-
+const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
+    groups = separateSpecials(groups, x => isSpecialName(x.name), x => rankIdx2.get(x.id) ?? 0, topTables);
     const tables: Table[] = [];
     for (let t = 0; t < numTables; t++) {
       const group = groups[t]; // 卓内の上位→下位
@@ -4371,7 +4489,7 @@ if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpe
     if (!isAdmin) return;
     const r = seating[rIdx];
     if (r.tables.some(t => t.isSubmitted)) { alert('送信済みの卓があるため再決定できません。'); return; }
-    if (!window.confirm('現在の順位をもとに、この回戦の卓組を決め直しますか？')) return;
+    if (!window.confirm(r.mode === 'planned' ? 'この回戦の卓組を、もう一度抽選し直しますか？' : '現在の順位をもとに、この回戦の卓組を決め直しますか？')) return;
     const updated = [...seating];
     updated[rIdx] = resolvePendingRound(updated, rIdx);
     setSeating(updated);
@@ -9073,7 +9191,7 @@ if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpe
                   {entryPlayerIds.map(id => <option key={id} value={id}>{proMarkedName(dbPlayers.find(p => p.id === id)?.name || '不明')}</option>)}
                 </select>
                 <p className="text-[10px] text-[#a99d8c] mt-1.5 leading-relaxed">
-                  ※ 卓組は3回戦までが先に決まります。4〜6回戦は、3回戦終了後に、その時点の順位の上位9名が3人ずつ1回ずつ特別プロと同卓します（同卓した人どうしの重なりと順位の偏りを避けて自動で決めます）。特別プロは今大会成績の順位には載りません。
+                  ※ 卓組は3回戦までが先に決まります。4〜6回戦は、3回戦終了後に、その時点の順位の上位9名が3人ずつ1回ずつ特別プロと同卓します。特別プロの卓以外は、順位に関係なく抽選します（同じ2人の再同卓・プロ同士の同卓・風の偏りを避けます）。順位順で決まるのは、最後の2回戦だけです。特別プロは今大会成績の順位には載りません。
                 </p>
               </div>
                     </div>
@@ -9364,7 +9482,7 @@ if (specialProId && SPECIAL_PRO_ROUNDS.includes(target.round)) return resolveSpe
                         )}
                         {!r.isPending && isAdmin && r.mode !== 'normal' && !r.tables.some(t => t.isSubmitted) && (
                           <button onClick={() => handleReshufflePendingRound(rIdx)} className="text-[11px] bg-[#f3eee4] hover:bg-[#e7dfd1] text-[#625a4f] px-2.5 py-1.5 rounded-lg font-bold transition">
-                            🔄 現在の順位で再決定
+                            {r.mode === 'planned' ? '🔄 もう一度抽選' : '🔄 現在の順位で再決定'}
                           </button>
                         )}
                       </div>
