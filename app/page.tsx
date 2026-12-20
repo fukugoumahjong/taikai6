@@ -4796,6 +4796,34 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     setIsResetting(false);
   };
 
+  // 大会を「卓組を生成した直後」の状態に戻す。最初に決めた回戦（1〜3回戦など）の卓組はそのまま残し、得点は全て消す。
+  // 後決めの回戦（順位や抽選で、前の回戦が終わってから決まる回戦）は、決め直しの状態に戻る（その都度、新しく決まる）
+  const handleRewindToDrawing = async () => {
+    if (!isAdmin) return;
+    const keptRounds = seating.filter(r => r.mode === 'normal' && r.tables.length > 0).map(r => r.round);
+    if (keptRounds.length === 0) { alert('戻せる卓組がありません。'); return; }
+    if (!window.confirm(`【卓組の生成直後に戻す】\n\n・${keptRounds[0]}〜${keptRounds[keptRounds.length - 1]}回戦の卓組は、そのまま残します\n・入力済みの得点は全て消します（送信済みの分は、通算成績からも取り消します）\n・それ以降の回戦は、決め直しになります（前の回戦が終わるたびに、新しく決まります）\n・状態は「卓組抽選中」に戻ります\n\n実行しますか？`)) return;
+    try {
+      // 送信済みの卓は、すでに通算成績へ加算されているので、先に取り消す（大会のリセットと同じ）
+      const reverses: { id: string; pointDelta: number }[] = [];
+      seating.forEach(r => r.tables.forEach(t => { if (t.isSubmitted) t.players.forEach(pl => reverses.push({ id: pl.playerId, pointDelta: -pl.point })); }));
+      if (reverses.length > 0 && !currentTournamentArchived) await api.updatePlayersScores(reverses);
+      try { const pl = await api.getPlayers(); if (pl.length > 0) setDbPlayers(pl); } catch { /* 表示の更新だけ */ }
+    } catch (err) {
+      console.error(err);
+      alert('通算成績の取り消し中にエラーが発生しました。処理を中断します。');
+      return;
+    }
+    const rebuilt: Round[] = seating.map(r => (r.mode === 'normal' && r.tables.length > 0
+      ? { ...r, tables: r.tables.map(t => ({ ...t, isCalculated: false, isSubmitted: false, players: t.players.map(pl => ({ ...pl, score: 300, point: 0.0, chonbo: 0 })) })) }
+      : { ...r, tables: [], isPending: true, sitOutIds: [] }));
+    setSeating(rebuilt);
+    setRoundOpen({}); setTableOpen({}); setSheetRound(null);
+    updateTimer(prev => ({ ...prev, startAts: {} }));
+    setTournamentPhase('drawing');
+    alert('卓組の生成直後の状態に戻しました。');
+  };
+
   const handleResetTournament = async () => {
     if (!isAdmin) return;
     if (!window.confirm('【警告】現在の大会の進行を全てリセットしますか？')) return;
@@ -9336,6 +9364,15 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                           <button onClick={handleArchiveCurrentTournament} disabled={isArchivingCurrent} className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-[#d4c9b7] text-white px-4 py-2 rounded-lg font-bold text-sm transition">
                             {isArchivingCurrent ? '保存中...' : '📦 過去大会にアーカイブ'}
                           </button>
+                        )}
+                        {seating.some(r => r.mode === 'normal' && r.tables.length > 0) && (
+
+                          <button onClick={handleRewindToDrawing} className="bg-amber-100 hover:bg-amber-200 text-amber-800 px-4 py-2 rounded-lg font-bold text-sm transition">
+
+                            ↩︎ 卓組の生成直後に戻す
+
+                          </button>
+
                         )}
                         <button onClick={handleResetTournament} className="bg-red-100 hover:bg-red-200 text-red-700 px-4 py-2 rounded-lg font-bold text-sm transition">
                           大会をリセット
