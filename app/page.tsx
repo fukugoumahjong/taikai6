@@ -4606,48 +4606,6 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     setSeating(updated);
   };
 
-    const calcTableInPlace = (table: Table): string | null => {
-    const sum = table.players.reduce((acc, p) => acc + (p.score || 0), 0);
-    const diff = 1200 - sum;
-    
-    if (diff < 0) { return '得点の合計が120,000点を超えています。'; }
-    if (diff % 10 !== 0) { return '不足分が1,000点単位ではありません。'; }
-
-    const sorted = table.players.map((p, index) => ({ score: p.score, index })).sort((a, b) => b.score - a.score);
-    
-    const topScore = sorted[0].score;
-    const topTiedCount = sorted.filter(p => p.score === topScore).length;
-    
-    let i = 0;
-    while (i < sorted.length) {
-      let j = i;
-      while (j < sorted.length && sorted[j].score === sorted[i].score) j++;
-      
-      const tieCount = j - i;
-      let umaSum = 0;
-      for (let k = i; k < j; k++) umaSum += rule.uma[k];
-      const splitUma = umaSum / tieCount;
-
-      for (let k = i; k < j; k++) {
-        const item = sorted[k];
-        let pt = (item.score - rule.returnPoint) / 10;
-        pt += splitUma;
-        
-        // 供託・不足分(diff)をトップ(同点トップなら等分)に加算
-        if (item.score === topScore) pt += (diff / 10) / topTiedCount;
-
-        // チョンボ罰符 (順位点計算のあとに減算)
-        pt -= CHONBO_PENALTY * (table.players[item.index].chonbo || 0);
-        
-        table.players[item.index].point = Math.round(pt * 10) / 10;
-      }
-      i = j;
-    }
-
-    table.isCalculated = true;
-    return null;
-  };
-
   const calculateTablePoints = (rIdx: number, tIdx: number) => {
     if (!canEditTable(seating[rIdx].tables[tIdx])) return;
     const updated = [...seating];
@@ -4700,36 +4658,6 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   const submittingTables = useRef<Set<string>>(new Set());
 
 
-  // TEST-ONLY START（テスト用。大会前に、この START〜END の間を丸ごと削除する）
-  const handleTestFillRound = async () => {
-    if (!isAdmin || tournamentPhase !== 'playing') return;
-    const rIdx = seating.findIndex(r => !r.isPending && r.tables.length > 0 && !r.tables.every(t => t.isSubmitted));
-    if (rIdx < 0) { alert('入力できる回戦がありません。'); return; }
-    if (!window.confirm(`【テスト用】${seating[rIdx].round}回戦の全卓に、ランダムな得点を入れて送信します。\n通算成績にも加算されます（大会のリセットで取り消されます）。`)) return;
-    const updated = [...seating];
-    try {
-      for (const table of updated[rIdx].tables) {
-        if (table.isSubmitted) continue;
-        const sc = [300, 300, 300, 300]; // 合計12万点のまま、点棒をランダムに動かす
-        for (let k = 0; k < 8; k++) {
-          const a = Math.floor(Math.random() * 4); const b = (a + 1 + Math.floor(Math.random() * 3)) % 4; const amt = 5 + Math.floor(Math.random() * 56);
-          sc[a] -= amt; sc[b] += amt;
-        }
-        table.players.forEach((pl, i) => { pl.score = sc[i]; pl.chonbo = 0; });
-        const err = calcTableInPlace(table);
-        if (err) { alert(err); return; }
-        await api.updatePlayersScores(table.players.map(pl => ({ id: pl.playerId, pointDelta: pl.point })));
-        table.isSubmitted = true;
-      }
-    } catch (err) {
-      console.error(err);
-      alert('テスト入力の途中でエラーが出ました。通算成績が途中まで加算されている可能性があるので、「大会をリセット」してやり直してください。');
-    } finally {
-      setSeating([...updated]);
-      try { const pl = await api.getPlayers(); if (pl.length > 0) setDbPlayers(pl); } catch { /* 表示の更新だけ */ }
-    }
-  };
-  // TEST-ONLY END
 
 
 
@@ -9425,14 +9353,6 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
 
             {(tournamentPhase === 'playing' || (tournamentPhase === 'drawing' && isAdmin)) && (
               <div className="space-y-6">
-            {/* TEST-ONLY START（テスト用。大会前に、この START〜END の間を丸ごと削除する） */}
-            {isAdmin && tournamentPhase === 'playing' && (
-              <div className="rounded-xl border-2 border-dashed border-red-400 bg-red-50 p-3">
-                <p className="text-xs font-black text-red-700 mb-2">🧪 テスト用（本番では使わない・大会前に削除します）</p>
-                <button onClick={handleTestFillRound} className="w-full min-h-[44px] rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-black">ランダムな結果を入れる（次の回戦の全卓）</button>
-              </div>
-            )}
-            {/* TEST-ONLY END */}
             {isAdmin && seating.length > 0 && (() => {
               const audit = auditSeating(seating);
               const ng = audit.proClashes.length > 0;
