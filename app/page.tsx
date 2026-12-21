@@ -9296,7 +9296,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                 <h2 className="text-2xl font-black text-[#5e190e] mb-6">今大会のエントリー</h2>
                 
                 {!isAdmin ? (
-                   <p className="text-[#625a4f] font-bold">管理者が大会を開始するのをお待ちください...</p>
+                   <p className="text-[#625a4f] font-bold">大会開始までお待ちください・・・</p>
                 ) : (
                   <>
                     {nextEntry && nextEntry.playerIds.length > 0 && tournamentPhase === 'entry' && (
