@@ -2771,7 +2771,7 @@ const writePendingSubmits = (v: Record<string, string[]>) => { try { localStorag
 // サーバーへの保存が確認できた（送信済みになっている）卓の記録だけを消す
 const clearConfirmedSubmits = (rounds: Round[], tournamentNo: any) => {
   const pend = readPendingSubmits();
-  rounds.forEach(r => r.tables.forEach(t => { if (t.isSubmitted) delete pend[`${tournamentNo}:${r.round}-${t.tableNumber}`]; }));
+  rounds.forEach(r => r.tables.forEach(t => { if (t.isSubmitted) delete pend[`${currentResetEpoch}:${tournamentNo}:${r.round}-${t.tableNumber}`]; }));
   writePendingSubmits(pend);
 };
 
@@ -2848,6 +2848,7 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
 
 // 大会リセットの世代。リセットのたびに新しい値になり、これより古い世代の画面（リセット前の内容を開いたままの端末）からの保存は受け付けない
 let currentResetEpoch = 0;
+const APP_BUILD = '2026-12-23-a'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
 
 const countSubmittedTables = (seating: any): number =>
   Array.isArray(seating) ? seating.reduce((n: number, r: any) => n + (Array.isArray(r?.tables) ? r.tables.filter((t: any) => t?.isSubmitted).length : 0), 0) : 0;
@@ -3052,15 +3053,32 @@ const api = {
     return data.data;
   },
 
+  // サーバー上の現在の世代（無ければ null）
+  peekResetEpoch: async (): Promise<number | null> => {
+    try {
+      const { data, error } = await supabase.from('tournaments').select('e:data->>resetEpoch').eq('id', 'current').maybeSingle();
+      if (error || !data) return null;
+      const n = Number((data as any).e);
+      return Number.isFinite(n) ? n : 0;
+    } catch { return null; }
+  },
+  // 新しい世代の値。端末の時計がずれていても、サーバーの世代・自分の世代より必ず大きくなる
+  nextResetEpoch: async (): Promise<number> => {
+    const srv = await api.peekResetEpoch();
+    return Math.max(Date.now(), (srv || 0) + 1, currentResetEpoch + 1);
+  },
+
   saveCurrentTournament: async (tournamentData: any): Promise<boolean> => {
+    // この保存が「どの世代の内容か」は、呼ばれた時点で確定させる（途中でリセットされても、古い内容に新しい世代の印が付かないように）
+    const myEpoch = currentResetEpoch;
     // 古い画面や、読み込みに失敗した画面が、進行中の大会データを上書きしてしまうのを防ぐ
     try {
       const hasSeatingNow = Array.isArray(tournamentData?.seating) && tournamentData.seating.length > 0;
       const { data: eh } = await supabase.from('tournaments').select('e:data->>resetEpoch, n:data->>submittedCount').eq('id', 'current').maybeSingle();
       const serverEpoch = Number((eh as any)?.e) || 0;
       const serverN = Number((eh as any)?.n) || 0;
-      if (hasSeatingNow && serverEpoch > currentResetEpoch) return true; // リセット前の古い内容
-      if (!hasSeatingNow && serverN > 0 && serverEpoch === currentResetEpoch) return true; // 空の状態で、送信済みの成績があるデータを上書きしない
+      if (hasSeatingNow && serverEpoch > myEpoch) return true; // リセット前の古い内容
+      if (!hasSeatingNow && serverN > 0 && serverEpoch === myEpoch) return true; // 空の状態で、送信済みの成績があるデータを上書きしない
     } catch { /* 確認できなければ通常どおり保存 */ }
     // すでに過去大会として登録済みの大会の進行データは保存しない。
     // （アーカイブ後に、古い画面を開いたままの端末が、クリアしたはずのデータを書き戻してしまうのを防ぐ）
@@ -3077,23 +3095,32 @@ const api = {
         }
       }
     } catch { /* 確認できなければ通常どおり保存 */ }
+    const row = { ...tournamentData, resetEpoch: myEpoch, submittedCount: countSubmittedTables(tournamentData?.seating), lastWriter: { build: APP_BUILD, ua: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 140) : '', at: Date.now() } };
+    const stamp = new Date().toISOString();
+    // 「サーバーの世代が自分以下のときだけ」書き込む（確認と書き込みを1回の操作にして、その間に他の端末がリセットしても、古い内容で上書きしない）
+    try {
+      const upd = await supabase.from('tournaments').update({ data: row, updated_at: stamp }).eq('id', 'current').lte('data->>resetEpoch', String(myEpoch)).select('id');
+      if (!upd.error) {
+        if (upd.data && upd.data.length > 0) return true;
+        const { data: cur } = await supabase.from('tournaments').select('e:data->>resetEpoch').eq('id', 'current').maybeSingle();
+        if (!cur) {
+          const ins = await supabase.from('tournaments').insert({ id: 'current', data: row, updated_at: stamp });
+          if (!ins.error) return true;
+          if ((ins.error as any).code !== '23505') { console.error('大会状態保存エラー:', ins.error); return false; }
+          return false; // ほぼ同時に別の端末が作成した。呼び出し側のやり直しに任せる
+        }
+        const e = (cur as any).e;
+        if (e !== null && e !== undefined && Number.isFinite(Number(e)) && Number(e) > myEpoch) return true; // 古い世代の内容なので書き込まない
+        // 世代の印が無い古い形式のデータだけは、従来どおり上書きする
+      } else {
+        console.error('条件付きの保存に失敗。従来の保存に切り替えます:', upd.error);
+      }
+    } catch (err) { console.error('条件付きの保存で例外。従来の保存に切り替えます:', err); }
     const { error } = await supabase
       .from('tournaments')
-      .upsert({
-        id: 'current',
-        data: { ...tournamentData, resetEpoch: currentResetEpoch, submittedCount: countSubmittedTables(tournamentData?.seating) },
-        updated_at: new Date().toISOString(),
-      });
+      .upsert({ id: 'current', data: row, updated_at: stamp });
     if (error) { console.error('大会状態保存エラー:', error); return false; }
     return true;
-  },
-
-  clearCurrentTournament: async () => {
-    const { error } = await supabase
-      .from('tournaments')
-      .delete()
-      .eq('id', 'current');
-    if (error) console.error('大会リセットエラー:', error);
   },
 
   // 次の大会の参加選手の事前登録（tournaments テーブルの別の行 id='next_entry' に保存）
@@ -3155,9 +3182,16 @@ const api = {
       if (error) throw new Error(`過去大会の復元に失敗: ${error.message}`);
     }
     if (b.currentTournament !== undefined) {
-      const { error } = b.currentTournament === null
-        ? await supabase.from('tournaments').delete().eq('id', 'current')
-        : await supabase.from('tournaments').upsert({ id: 'current', data: b.currentTournament, updated_at: new Date().toISOString() });
+      const epoch = await api.nextResetEpoch();
+      let keepEntry: EntrySettings | null = null;
+      if (b.currentTournament === null) { try { keepEntry = await api.getEntrySettings(); } catch { /* 空の選択のまま */ } }
+      const { error } = await supabase.from('tournaments').upsert({
+        id: 'current',
+        data: b.currentTournament === null
+          ? { tournamentPhase: 'entry', entryPlayerIds: keepEntry ? keepEntry.entryPlayerIds : [], seating: [], playerLimits: keepEntry ? keepEntry.playerLimits : {}, resetEpoch: epoch, submittedCount: 0 }
+          : { ...b.currentTournament, resetEpoch: epoch, submittedCount: countSubmittedTables((b.currentTournament as any)?.seating) },
+        updated_at: new Date().toISOString(),
+      });
       if (error) throw new Error(`今大会の復元に失敗: ${error.message}`);
     }
     if (b.nextEntry !== undefined) {
@@ -3489,6 +3523,7 @@ export default function Home() {
   // 管理者以外は、大会が始まる（playingになる）まで数秒おきに最新状態を確認する。
   // （「卓組抽選中」の画面から、大会開始と同時に自動で切り替わるようにするため）
   const lastPolledJson = useRef('');
+  const loadEchoSkipped = useRef(false);
   useEffect(() => {
     if (!isLoaded || isAdmin || tournamentPhase === 'playing') return;
     let busy = false;
@@ -3508,6 +3543,8 @@ export default function Home() {
 
   useEffect(() => {
     if (!isLoaded) return;
+    // 読み込み直後の1回目は、サーバーの内容をそのまま書き戻すだけなので保存しない（ページを開いただけで、古い内容や別の端末の状態を書き込まないため）
+    if (!loadEchoSkipped.current) { loadEchoSkipped.current = true; return; }
     // 管理者以外が入力できるのは大会進行中だけ。それ以外の時間帯は保存しない
     // （古い画面の内容で、管理者が更新した最新状態を上書きしてしまうのを防ぐため）
     if (!isAdmin && tournamentPhase !== 'playing') return;
@@ -3620,6 +3657,33 @@ export default function Home() {
     }, pollMs);
     return () => clearInterval(timer);
   }, [isLoaded, isAdmin, tournamentPhase]);
+
+  // 世代の監視（全ての画面・全ての段階）。他の端末でリセット・アーカイブ・復元が行われていたら、
+  // 古い内容を保存してしまう前に、最新の状態を読み込み直す（スマホが復帰したときにも確認する）
+  useEffect(() => {
+    if (!isLoaded) return;
+    let busy = false;
+    const check = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const srv = await api.peekResetEpoch();
+        if (srv !== null && srv > currentResetEpoch) {
+          let last = 0;
+          try { last = Number(sessionStorage.getItem('epochReloadAt') || '0'); } catch { /* 無視 */ }
+          if (Date.now() - last > 15000) {
+            try { sessionStorage.setItem('epochReloadAt', String(Date.now())); } catch { /* 無視 */ }
+            window.location.reload();
+          }
+        }
+      } finally { busy = false; }
+    };
+    const timer = setInterval(() => { if (!document.hidden) check(); }, 10000);
+    const onWake = () => { if (!document.hidden) check(); };
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onWake); window.removeEventListener('focus', onWake); };
+  }, [isLoaded]);
 
   // ----------------------------------------
   // A. プレイヤー管理 & 編集機能
@@ -4199,8 +4263,14 @@ export default function Home() {
   };
 
   // 管理者が卓組を確認し終えたら、大会を開始する（ここから得点入力が可能になる）
-  const handleStartTournament = () => {
+  const handleStartTournament = async () => {
     if (!isAdmin || tournamentPhase !== 'drawing') return;
+    // 開始前の安全確認: サーバー上の最新の状態に、前回のテストなどで残った成績が無いかを確かめる
+    let latest: any = null;
+    try { latest = await api.getCurrentTournament(true); } catch { alert('サーバーの状態を確認できませんでした。通信を確認して、もう一度お試しください。'); return; }
+    if ((Number(latest?.resetEpoch) || 0) > currentResetEpoch) { alert('別の端末で大会の状態が更新されています。画面を読み込み直します。'); window.location.reload(); return; }
+    const leftover = Math.max(countSubmittedTables(latest?.seating), countSubmittedTables(seatingRef.current));
+    if (leftover > 0) { alert(`【開始できません】\n大会開始前なのに、送信済みの成績が${leftover}卓分残っています。\n前回のテストの残りの可能性があります。\n\n「大会をリセット」で消してから、卓組を作り直してください。`); return; }
     if (!window.confirm('大会を開始しますか？\n開始すると、全員に卓組が公開され、得点入力ができるようになります。')) return;
     setDrawingAnnounced(false);
     if (nextEntry && nextEntry.no === tournamentNo) commitNextEntry(null); // この大会の事前登録は使い終わったので消す
@@ -4701,7 +4771,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       } catch { /* 取得できなければ手元の状態で続行 */ }
 
             // 前回の途中で加算が済んだ選手は飛ばす（二重に加算しない）。1人終わるたびに端末へ記録する
-      const pendKey = `${tournamentNo}:${lockKey}`;
+      const pendKey = `${currentResetEpoch}:${tournamentNo}:${lockKey}`; // 世代つき（リセット前の古い記録と混ざらない）
       const pend = readPendingSubmits();
       const applied = new Set(pend[pendKey] || []);
       const updates = table.players.filter(p => !applied.has(p.playerId)).map(p => ({ id: p.playerId, pointDelta: p.point }));
@@ -4837,7 +4907,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     setBackupBusy(true);
     const saved = await takeBackup('復元前');
     if (!saved && !window.confirm('いまの状態をバックアップできませんでした。このまま復元しますか？')) { setBackupBusy(false); return; }
-    currentResetEpoch = Date.now();
+    currentResetEpoch = await api.nextResetEpoch();
     const ok = await api.saveCurrentTournament({ ...t, timer: { ...(t.timer || {}), stamp: Date.now() } });
     setBackupBusy(false);
     if (!ok) { alert('復元の保存に失敗しました。通信を確認して、もう一度お試しください。'); return; }
@@ -4882,7 +4952,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       : { ...r, tables: [], isPending: true, sitOutIds: [] }));
     // 先にサーバーへ保存する（保存前に画面だけ戻すと、サーバーに残っている古い得点が、定期確認でまた取り込まれてしまうため）
     // 世代を新しくして、リセット前の画面からの保存・取り込みを受け付けなくする
-    currentResetEpoch = Date.now();
+    currentResetEpoch = await api.nextResetEpoch();
     const rewoundOk = await api.saveCurrentTournament({ tournamentPhase: 'drawing', entryPlayerIds, roundsCount, seating: rebuilt, playerLimits, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced });
     if (!rewoundOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
     setSeating(rebuilt);
@@ -4918,7 +4988,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
         }
         // 先にサーバー上の大会データを消してから画面の状態を戻す（順序が逆だと、自動保存の直後に消されてしまう）
         // 行を消すのではなく、空の状態を新しい世代で保存する（行を消すだけだと、古い画面が書き戻して、再読み込みで元に戻ってしまうため）
-      currentResetEpoch = Date.now();
+      currentResetEpoch = await api.nextResetEpoch();
       const clearedOk = await api.saveCurrentTournament({ tournamentPhase: 'entry', entryPlayerIds, roundsCount, seating: [], playerLimits, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced: false });
       if (!clearedOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
         // 参加者の選択と出場限定（特別プロを含む）は、リセットしても残す。次の大会の準備で、また選び直さなくて済むようにするため
@@ -5021,7 +5091,13 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       await api.saveArchive({ name, ruleName: RULE_NAME, standings, hanchans: [...hanchans].reverse().map((h, i) => ({ ...h, no: i + 1 })), penalties });
       // 2. 今大会の進行をクリア（通算ポイントは取り消さない）
       await takeBackup('クリア前');
-      await api.clearCurrentTournament();
+      // 行を消さず、新しい世代の「空の大会」に置き換える（古い画面が、アーカイブ済みの内容を書き戻せないようにするため）
+      {
+        const keep = await api.getEntrySettings();
+        currentResetEpoch = await api.nextResetEpoch();
+        const clearedOk = await api.saveCurrentTournament({ tournamentPhase: 'entry', entryPlayerIds: keep ? keep.entryPlayerIds : [], roundsCount, seating: [], playerLimits: keep ? keep.playerLimits : {}, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced: false });
+        if (!clearedOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
+      }
       setSeating([]); setDrawingAnnounced(false);
       { const saved = await api.getEntrySettings(); setEntryPlayerIds(saved ? saved.entryPlayerIds : []); setPlayerLimits(saved ? saved.playerLimits : {}); }
       updateTimer(prev => ({ ...prev, startAts: {} }));
@@ -5051,7 +5127,13 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     if (!window.confirm(`第${no}回はすでに過去大会に登録済みです。\n残っている今大会の進行データをクリアします。\n\n※通算ポイントは変更しません（過去大会に含まれているため）。`)) return;
     try {
       await takeBackup('クリア前');
-      await api.clearCurrentTournament();
+      // 行を消さず、新しい世代の「空の大会」に置き換える（古い画面が、アーカイブ済みの内容を書き戻せないようにするため）
+      {
+        const keep = await api.getEntrySettings();
+        currentResetEpoch = await api.nextResetEpoch();
+        const clearedOk = await api.saveCurrentTournament({ tournamentPhase: 'entry', entryPlayerIds: keep ? keep.entryPlayerIds : [], roundsCount, seating: [], playerLimits: keep ? keep.playerLimits : {}, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced: false });
+        if (!clearedOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
+      }
       setSeating([]); setDrawingAnnounced(false);
       { const saved = await api.getEntrySettings(); setEntryPlayerIds(saved ? saved.entryPlayerIds : []); setPlayerLimits(saved ? saved.playerLimits : {}); }
       updateTimer(prev => ({ ...prev, startAts: {} }));
@@ -9165,6 +9247,12 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {isAdmin && (tournamentPhase === 'entry' || tournamentPhase === 'drawing') && countSubmittedTables(seating) > 0 && (
+              <div className="bg-red-50 border-2 border-red-400 rounded-2xl p-4 text-sm font-bold text-red-800">
+                ⚠️ 大会開始前なのに、送信済みの成績が{countSubmittedTables(seating)}卓分残っています。前回のテストの残りの可能性があります。「大会をリセット」で消してから始めてください（このままでは大会を開始できません）。
               </div>
             )}
 
