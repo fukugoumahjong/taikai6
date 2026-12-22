@@ -2848,7 +2848,7 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
 
 // 大会リセットの世代。リセットのたびに新しい値になり、これより古い世代の画面（リセット前の内容を開いたままの端末）からの保存は受け付けない
 let currentResetEpoch = 0;
-const APP_BUILD = '2026-12-23-a'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
+const APP_BUILD = '2026-12-23-d'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
 
 const countSubmittedTables = (seating: any): number =>
   Array.isArray(seating) ? seating.reduce((n: number, r: any) => n + (Array.isArray(r?.tables) ? r.tables.filter((t: any) => t?.isSubmitted).length : 0), 0) : 0;
@@ -2988,7 +2988,12 @@ const api = {
   // ここではポイントの加減算のみ行う。失敗を握りつぶさず、1件でも失敗したら例外を投げる。
   updatePlayersScores: async (updates: { id: string; pointDelta: number }[], onApplied?: (id: string) => void) => {
     const failures: string[] = [];
-    for (const u of updates) {
+    // 同じ選手の増減は、先に合計して1回で更新する（卓ごと・選手ごとに1件ずつ更新すると、数百件×2回の通信になり、リセットが何分も終わらない）
+    const merged = new Map<string, number>();
+    for (const u of updates) merged.set(u.id, (merged.get(u.id) || 0) + u.pointDelta);
+    const entries = Array.from(merged, ([id, d]) => ({ id, pointDelta: Math.round(d * 10) / 10 }));
+    // 違う選手の更新は互いに影響しないので、同時に最大8人分ずつ進める（1人ずつ順番に待つより、ずっと速い）
+    const applyOne = async (u: { id: string; pointDelta: number }) => {
       // 別の端末が同時に同じ選手のポイントを更新すると、読み取り→書き込みの間に値が変わり
       // 片方の加算が消える（通算がズレる）。更新時に「読み取った値のままか」を条件にして、
       // 変わっていたら読み取り直してやり直す。
@@ -3021,7 +3026,10 @@ const api = {
         else await new Promise(r => setTimeout(r, 80 + Math.random() * 120));
       }
       if (!done) failures.push(u.id);
-    }
+    };
+    let nextIdx = 0;
+    const worker = async () => { while (nextIdx < entries.length) { const u = entries[nextIdx++]; await applyOne(u); } };
+    await Promise.all(Array.from({ length: Math.min(8, entries.length) }, worker));
     if (failures.length > 0) {
       throw new Error(`通算ポイントの更新に失敗した選手があります（${failures.length}件）。players テーブルの update 権限（RLSポリシー）を確認してください。`);
     }
@@ -3060,6 +3068,15 @@ const api = {
       if (error || !data) return null;
       const n = Number((data as any).e);
       return Number.isFinite(n) ? n : 0;
+    } catch { return null; }
+  },
+  // 世代・送信済みの卓数・最後に書いた画面の版（読めなければ null）
+  peekCurrentSummary: async (): Promise<{ epoch: number; submitted: number; build: string } | null> => {
+    try {
+      const { data, error } = await supabase.from('tournaments').select('e:data->>resetEpoch, n:data->>submittedCount, b:data->lastWriter->>build').eq('id', 'current').maybeSingle();
+      if (error || !data) return null;
+      const d = data as any;
+      return { epoch: Number.isFinite(Number(d.e)) ? Number(d.e) : 0, submitted: Number(d.n) || 0, build: typeof d.b === 'string' ? d.b : '' };
     } catch { return null; }
   },
   // 新しい世代の値。端末の時計がずれていても、サーバーの世代・自分の世代より必ず大きくなる
@@ -3352,6 +3369,7 @@ export default function Home() {
   const [isResetting, setIsResetting] = useState(false);
   const [resetCountdown, setResetCountdown] = useState(0);
   const [resetSeconds, setResetSeconds] = useState(60);
+  const [resetWorking, setResetWorking] = useState(false);
   const seatingRef = useRef<Round[]>([]);
   const [resetMessage, setResetMessage] = useState('リセット待機中...');
 
@@ -3667,12 +3685,17 @@ export default function Home() {
       if (busy) return;
       busy = true;
       try {
-        const srv = await api.peekResetEpoch();
-        if (srv !== null && srv > currentResetEpoch) {
+        const sum = await api.peekCurrentSummary();
+        if (!sum) return;
+        // 画面の版: 新しい版の画面が書き込んだ印を見つけたら、古い版のまま開いている画面を、自動で読み込み直す（同じ版のために読み込み直すのは1回だけ）
+        let doneFor = '';
+        try { doneFor = sessionStorage.getItem('buildReloadFor') || ''; } catch { /* 無視 */ }
+        const needBuildReload = !!sum.build && sum.build > APP_BUILD && doneFor !== sum.build;
+        if (sum.epoch > currentResetEpoch || needBuildReload) {
           let last = 0;
           try { last = Number(sessionStorage.getItem('epochReloadAt') || '0'); } catch { /* 無視 */ }
           if (Date.now() - last > 15000) {
-            try { sessionStorage.setItem('epochReloadAt', String(Date.now())); } catch { /* 無視 */ }
+            try { sessionStorage.setItem('epochReloadAt', String(Date.now())); if (needBuildReload) sessionStorage.setItem('buildReloadFor', sum.build); } catch { /* 無視 */ }
             window.location.reload();
           }
         }
@@ -4926,13 +4949,33 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   };
   // 大会を「卓組を生成した直後」の状態に戻す。最初に決めた回戦（1〜3回戦など）の卓組はそのまま残し、得点は全て消す。
   // 後決めの回戦（順位や抽選で、前の回戦が終わってから決まる回戦）は、決め直しの状態に戻る（その都度、新しく決まる）
-  const handleRewindToDrawing = async () => {
+  // リセット・巻き戻しの10秒後に、サーバーが本当にその状態のままかを確かめる（古い画面が書き戻していたら、すぐ気づけるように）
+  const verifyAfterReset = (epoch: number) => {
+    setTimeout(async () => {
+      const sum = await api.peekCurrentSummary();
+      if (!sum) return;
+      if (sum.submitted > 0 || sum.epoch < epoch) {
+        alert('⚠️ リセットした直後に、別の画面（古い版のタブや、他の端末）から、古い内容が書き戻されました。\n\n・このMacの他のタブ、他の端末の画面を、全て閉じてください\n・そのあと、もう一度リセットしてください');
+      }
+    }, 10000);
+  };
+  // リセット系の処理は、同時に1つしか動かさない（終わる前にもう一度押されて、二重に実行されるのを防ぐ）
+  const resetBusyRef = useRef(false);
+  const withResetLock = async (fn: () => Promise<void>) => {
+    if (resetBusyRef.current) { alert('リセット系の処理を実行中です。終わるまでお待ちください。'); return; }
+    resetBusyRef.current = true;
+    try { await fn(); } finally { resetBusyRef.current = false; setIsResetting(false); setResetWorking(false); }
+  };
+  const handleRewindToDrawing = () => withResetLock(handleRewindToDrawingInner);
+  const handleResetTournament = () => withResetLock(handleResetTournamentInner);
+  const handleRewindToDrawingInner = async () => {
     if (!isAdmin) return;
     const keptRounds = seating.filter(r => r.mode === 'normal' && r.tables.length > 0).map(r => r.round);
     if (keptRounds.length === 0) { alert('戻せる卓組がありません。'); return; }
     if (!window.confirm(`【卓組の生成直後に戻す】\n\n・${keptRounds[0]}〜${keptRounds[keptRounds.length - 1]}回戦の卓組は、そのまま残します\n・入力済みの得点は全て消します（送信済みの分は、通算成績からも取り消します）\n・それ以降の回戦は、決め直しになります（前の回戦が終わるたびに、新しく決まります）\n・状態は「卓組抽選中」に戻ります\n\n実行しますか？`)) return;
     await runResetCountdown('卓組の生成直後に戻しています...');
     if (!window.confirm('【最終確認】待機時間が終了しました。\n本当に卓組の生成直後に戻しますか？')) return;
+    setResetMessage('卓組の生成直後に戻しています...'); setResetWorking(true); setIsResetting(true);
     // 待っている間に届いた送信も含めるため、いま現在の卓組を使う
     const seatingNow = seatingRef.current;
     if (!(await takeBackup('卓組の生成直後に戻す前')) && !window.confirm('バックアップを保存できませんでした。このまま戻しますか？')) return;
@@ -4955,6 +4998,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     currentResetEpoch = await api.nextResetEpoch();
     const rewoundOk = await api.saveCurrentTournament({ tournamentPhase: 'drawing', entryPlayerIds, roundsCount, seating: rebuilt, playerLimits, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced });
     if (!rewoundOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
+    else verifyAfterReset(currentResetEpoch);
     setSeating(rebuilt);
     setRoundOpen({}); setTableOpen({}); setSheetRound(null);
     updateTimer(prev => ({ ...prev, startAts: {} }));
@@ -4962,12 +5006,14 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     alert('卓組の生成直後の状態に戻しました。');
   };
 
-  const handleResetTournament = async () => {
+  const handleResetTournamentInner = async () => {
     if (!isAdmin) return;
     if (!window.confirm('【警告】現在の大会の進行を全てリセットしますか？')) return;
     await runResetCountdown('大会の進行をリセット中...', 60);
-    setTimeout(async () => {
+    await new Promise<void>(r => setTimeout(r, 100)); // 待機の黒い画面が消えて、確認の表示が出るまでの短い間
+    {
       if (window.confirm('【最終確認】待機時間が終了しました。\n本当に全てリセットしますか？')) {
+        setResetMessage('大会をリセットしています...'); setResetWorking(true); setIsResetting(true);
         if (!(await takeBackup('リセット前')) && !window.confirm('バックアップを保存できませんでした。このままリセットしますか？')) { setIsResetting(false); return; }
         try {
           // 送信済みの卓は既に通算成績へ加算されているため、リセット前に取り消す
@@ -4991,11 +5037,12 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       currentResetEpoch = await api.nextResetEpoch();
       const clearedOk = await api.saveCurrentTournament({ tournamentPhase: 'entry', entryPlayerIds, roundsCount, seating: [], playerLimits, timer: { ...timerState, startAts: {}, stamp: Date.now() }, tournamentNo, drawingAnnounced: false });
       if (!clearedOk) setUnsavedSubmit(true); // 保存できるまで自動で再試行する
+      else verifyAfterReset(currentResetEpoch);
         // 参加者の選択と出場限定（特別プロを含む）は、リセットしても残す。次の大会の準備で、また選び直さなくて済むようにするため
         setSeating([]); setDrawingAnnounced(false); updateTimer(prev => ({ ...prev, startAts: {} })); setTournamentPhase('entry'); setActiveTab('tournament');
         alert('大会状況をリセットしました。（送信済みだった分の通算成績も取り消し済みです）\n参加者の選択と出場限定の設定は残してあります。');
       }
-    }, 100);
+    }
   };
 
   // 今大会を過去大会としてアーカイブする。
@@ -7377,8 +7424,14 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
           <div className="animate-pulse flex flex-col items-center">
             <span className="text-red-500 text-6xl mb-4 block text-center">⚠️</span>
             <h2 className="text-2xl font-bold mb-2">{resetMessage}</h2>
-            <p className="text-lg">誤操作防止のため、{resetSeconds}秒間待機しています。</p>
-            <p className="text-6xl font-mono text-center mt-8 font-black text-red-400">{resetCountdown}</p>
+            {resetWorking ? (
+              <p className="text-lg text-center">処理中です。この画面を閉じずに、そのままお待ちください。</p>
+            ) : (
+              <>
+                <p className="text-lg">誤操作防止のため、{resetSeconds}秒間待機しています。</p>
+                <p className="text-6xl font-mono text-center mt-8 font-black text-red-400">{resetCountdown}</p>
+              </>
+            )}
           </div>
         </div>
       )}
