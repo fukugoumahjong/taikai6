@@ -79,6 +79,7 @@ type Table = {
   players: PlayerScore[];
   isCalculated: boolean;
   isSubmitted: boolean;
+  submittedAt?: number; // 結果を送信した時刻（エポックms）。「〇分前」の表示に使う
   revokedAt?: number; // 運営が「送信を取り消した」時刻。古い画面（取り消しを知らない端末）が、取り消しを送信済みに戻してしまうのを防ぐ印
 };
 
@@ -193,6 +194,18 @@ const normalizeTimer = (raw: any): TimerState => {
 // 開始時刻（エポックms）→ "HH:MM"（日本時間）
 const formatClock = (ms: number) =>
   new Intl.DateTimeFormat('ja-JP', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Tokyo' }).format(new Date(ms));
+
+// 結果の送信からの経過時間（〇分前）。表示が古くならないよう、この部品だけを定期的に再描画する
+function SubmittedAgo({ at }: { at: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 10000);
+    return () => clearInterval(t);
+  }, []);
+  // 端末の時計のずれで、マイナスにならないようにする
+  const minutes = Math.max(0, Math.floor((now - at) / 60000));
+  return <span className="font-bold text-[#a99d8c]">（{minutes}分前）</span>;
+}
 
 // ヘッダー下に全ページ共通で出すカウントダウン。1秒ごとの再描画はこの部品の中だけで完結させる
 function NextRoundTimerBar({ round, startAt, seatText, isAdmin, onOpenSettings }: {
@@ -3304,6 +3317,7 @@ export default function Home() {
   
   const [isResetting, setIsResetting] = useState(false);
   const [resetCountdown, setResetCountdown] = useState(0);
+  const [resetSeconds, setResetSeconds] = useState(60);
   const seatingRef = useRef<Round[]>([]);
   const [resetMessage, setResetMessage] = useState('リセット待機中...');
 
@@ -4703,6 +4717,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
 
     const updated = [...seating];
     updated[rIdx].tables[tIdx].isSubmitted = true;
+    updated[rIdx].tables[tIdx].submittedAt = Date.now();
     setSeating(updated);
     // 送信済みの状態をサーバーに保存できたことを確認する。失敗したら数回やり直し、それでもだめなら保存できるまで自動で再試行する
     {
@@ -4767,11 +4782,12 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   // ----------------------------------------
   // E. 大会全体のリセット
   // ----------------------------------------
-  // 誤操作防止のための共通30秒待機処理
-  const runResetCountdown = async (message: string) => {
+  // 誤操作防止のための共通待機処理（すべて60秒）
+  const runResetCountdown = async (message: string, seconds = 60) => {
     setResetMessage(message);
+    setResetSeconds(seconds);
     setIsResetting(true);
-    let count = 30;
+    let count = seconds;
     setResetCountdown(count);
     await new Promise<void>(resolve => {
       const timer = setInterval(() => {
@@ -4879,7 +4895,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   const handleResetTournament = async () => {
     if (!isAdmin) return;
     if (!window.confirm('【警告】現在の大会の進行を全てリセットしますか？')) return;
-    await runResetCountdown('大会の進行をリセット中...');
+    await runResetCountdown('大会の進行をリセット中...', 60);
     setTimeout(async () => {
       if (window.confirm('【最終確認】待機時間が終了しました。\n本当に全てリセットしますか？')) {
         if (!(await takeBackup('リセット前')) && !window.confirm('バックアップを保存できませんでした。このままリセットしますか？')) { setIsResetting(false); return; }
@@ -4990,6 +5006,13 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
       ? `\n\n※今季ポイントがズレている選手がいます（${totalMismatches.length}名）。アーカイブ前に「🔧 通算を検算して修正」を実行することをおすすめします。`
       : '';
     if (!window.confirm(`今大会を「${name}」として過去大会に保存します。\n\n・最終成績: ${standings.length}名\n・半荘ログ: ${hanchans.length}卓分\n・チョンボ記録: ${penalties.length}件\n\n保存後、今大会の進行はクリアされ、次の大会の準備状態に戻ります。\n※今季ポイントには送信時に加算済みのため、再度の加算はしません。${incompleteNote}${mismatchNote}`)) return;
+
+    // 誤操作防止の60秒待機。待っている間に成績が変わると、保存する内容とずれてしまうので、変わっていたら中止する
+    const submittedSig = (rs: Round[]) => JSON.stringify(rs.map(r => r.tables.filter(t => t.isSubmitted).map(t => [r.round, t.tableNumber, t.players.map(pl => [pl.playerId, pl.score, pl.point, pl.chonbo || 0])])));
+    const sigBefore = submittedSig(seating);
+    await runResetCountdown('今大会をアーカイブ中...', 60);
+    if (!window.confirm('【最終確認】待機時間が終了しました。\n本当に今大会をアーカイブして、今大会の進行をクリアしますか？')) return;
+    if (submittedSig(seatingRef.current) !== sigBefore) { alert('待機中に送信済みの成績が変わったため、アーカイブを中止しました。\nお手数ですが、もう一度「アーカイブ」を押してください。'); return; }
 
     setIsArchivingCurrent(true);
     try {
@@ -7272,7 +7295,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
           <div className="animate-pulse flex flex-col items-center">
             <span className="text-red-500 text-6xl mb-4 block text-center">⚠️</span>
             <h2 className="text-2xl font-bold mb-2">{resetMessage}</h2>
-            <p className="text-lg">誤操作防止のため、30秒間待機しています。</p>
+            <p className="text-lg">誤操作防止のため、{resetSeconds}秒間待機しています。</p>
             <p className="text-6xl font-mono text-center mt-8 font-black text-red-400">{resetCountdown}</p>
           </div>
         </div>
@@ -9655,7 +9678,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                                   const done = table.isSubmitted || table.isCalculated;
                                   return (
                                     <div key={table.tableNumber} className={`rounded-lg border px-1.5 py-1 min-w-0 ${isFinalTable(r, table) ? 'border-amber-400 bg-amber-50' : 'border-[#e7dfd1] bg-white'}`}>
-                                      <p className="text-[11px] font-black text-[#2d2721] truncate">{isFinalTable(r, table) && '👑 '}{isAdmin && specialProId && table.players.some(pl => pl.playerId === specialProId) && '🌟 '}{tableName(table.tableNumber)}{!table.isSubmitted && <span className="font-bold text-[#a99d8c]">（対局中）</span>}</p>
+                                      <p className="text-[11px] font-black text-[#2d2721] truncate">{isFinalTable(r, table) && '👑 '}{isAdmin && specialProId && table.players.some(pl => pl.playerId === specialProId) && '🌟 '}{tableName(table.tableNumber)}{!table.isSubmitted ? <span className="font-bold text-[#a99d8c]">（対局中）</span> : table.submittedAt ? <SubmittedAgo at={table.submittedAt} /> : null}</p>
                                       {getTableRankList(table).map(p => (
                                         <div key={p.playerId} className="flex items-center justify-between gap-1 text-xs leading-5">
                                           <span className="truncate min-w-0 text-[#473f36]">{p.name}</span>
