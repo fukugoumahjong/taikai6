@@ -2848,7 +2848,7 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
 
 // 大会リセットの世代。リセットのたびに新しい値になり、これより古い世代の画面（リセット前の内容を開いたままの端末）からの保存は受け付けない
 let currentResetEpoch = 0;
-const APP_BUILD = '2026-12-23-f'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
+const APP_BUILD = '2026-12-23-g'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
 
 const countSubmittedTables = (seating: any): number =>
   Array.isArray(seating) ? seating.reduce((n: number, r: any) => n + (Array.isArray(r?.tables) ? r.tables.filter((t: any) => t?.isSubmitted).length : 0), 0) : 0;
@@ -4686,7 +4686,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
   };
 
   // ----------------------------------------
-  // C. スコア計算 (供託のトップ取り + チョンボ)
+  // C. スコア計算 (素点 + 順位点 + チョンボ。供託は、ポイントに含めない)
   // ----------------------------------------
   // 管理者、または「その卓に座っていてまだ送信していない」ログイン中の選手なら編集可能。
   // 送信済みの卓は運営（管理者）にしか編集できない。
@@ -4726,9 +4726,6 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
 
     const sorted = table.players.map((p, index) => ({ score: p.score, index })).sort((a, b) => b.score - a.score);
     
-    const topScore = sorted[0].score;
-    const topTiedCount = sorted.filter(p => p.score === topScore).length;
-    
     let i = 0;
     while (i < sorted.length) {
       let j = i;
@@ -4744,8 +4741,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
         let pt = (item.score - rule.returnPoint) / 10;
         pt += splitUma;
         
-        // 供託・不足分(diff)をトップ(同点トップなら等分)に加算
-        if (item.score === topScore) pt += (diff / 10) / topTiedCount;
+        // 供託・不足分(diff)は、ポイントに含めない（トップにも加算しない）
 
         // チョンボ罰符 (順位点計算のあとに減算)
         pt -= CHONBO_PENALTY * (table.players[item.index].chonbo || 0);
