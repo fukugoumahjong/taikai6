@@ -2848,7 +2848,7 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
 
 // 大会リセットの世代。リセットのたびに新しい値になり、これより古い世代の画面（リセット前の内容を開いたままの端末）からの保存は受け付けない
 let currentResetEpoch = 0;
-const APP_BUILD = '2026-12-23-d'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
+const APP_BUILD = '2026-12-23-f'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
 
 const countSubmittedTables = (seating: any): number =>
   Array.isArray(seating) ? seating.reduce((n: number, r: any) => n + (Array.isArray(r?.tables) ? r.tables.filter((t: any) => t?.isSubmitted).length : 0), 0) : 0;
@@ -4621,7 +4621,8 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     const upTo = effectiveSheetRound();
     const isFinal = upTo >= roundsCount && latestFinishedRound() >= roundsCount;
     const fileBase = isFinal ? '最終成績' : `${upTo}回戦終了時点`;
-    splitSheetPages(rows).forEach((pg, i) => {
+    // ダウンロードは「下位 → 上位」の順（2ページに分かれるとき、下位を先に保存する）
+    [...splitSheetPages(rows)].reverse().forEach((pg, i) => {
       const canvas = renderStandingsSheetCanvas(pg.rows, { roundNos, title: pageTitle(pg.label) });
       setTimeout(() => {
         canvas.toBlob(blob => {
@@ -4768,6 +4769,28 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
 
 
 
+  // 回戦の全卓が送信済みなら、次の回戦の開始時刻（＝最後の卓が送信された時刻 + 休憩時間）を決める。
+  // ほぼ同時に別々の端末で最後の卓が送信されると、どちらの端末も「まだ全卓は終わっていない」と見てしまい、タイマーが始まらないことがある。
+  // そのため、送信の直後だけでなく、数秒後にも確かめ直す。
+  const tryStartNextRoundTimer = async (roundNo: number) => {
+    if (roundNo >= roundsCount) return;
+    let serverRound: Round | undefined;
+    try {
+      const latest = await api.getCurrentTournament();
+      serverRound = (latest?.seating as Round[] | undefined)?.find(x => x.round === roundNo);
+    } catch { /* 取得できなくても手元の状態で判定する */ }
+    const localRound = seatingRef.current.find(x => x.round === roundNo);
+    const tables = (localRound && localRound.tables.length > 0 ? localRound.tables : serverRound?.tables) || [];
+    if (tables.length === 0) return;
+    const allSubmitted = tables.every(t => t.isSubmitted || !!serverRound?.tables.find(x => x.tableNumber === t.tableNumber)?.isSubmitted);
+    if (!allSubmitted) return;
+    // 最後の卓が送信された時刻を基準にする（どの端末で確かめても、同じ時刻になる）。古い場合は今を基準にする
+    const finishedAt = Math.max(0, ...tables.map(t => t.submittedAt || 0), ...(serverRound?.tables || []).map(t => t.submittedAt || 0));
+    const base = finishedAt > 0 && Date.now() - finishedAt < 60000 ? finishedAt : Date.now();
+    const nextRound = roundNo + 1;
+    updateTimer(prev => (prev.startAts[nextRound] ? prev : { ...prev, startAts: { ...prev.startAts, [nextRound]: base + prev.breakMinutes * 60 * 1000 } }));
+  };
+
   const handleSubmitTable = async (rIdx: number, tIdx: number) => {
     const table = seating[rIdx].tables[tIdx];
     if (!canEditTable(table)) return;
@@ -4782,6 +4805,13 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
 
     submittingTables.current.add(lockKey);
     try {
+      // 大会がリセットされた後の古い画面から送信すると、通算ポイントだけが加算されて、卓の結果は保存されない。加算の前に止める
+      const sumNow = await api.peekCurrentSummary();
+      if (sumNow && sumNow.epoch > currentResetEpoch) {
+        alert('別の端末で、大会の状態が更新されています。この画面を読み込み直します。\n（読み込み直したあと、もう一度送信してください）');
+        window.location.reload();
+        return;
+      }
       // 別の端末ですでに送信済みの卓なら、二重に加算しない
       try {
         const latest = await api.getCurrentTournament();
@@ -4826,24 +4856,11 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     // 送信した卓は自動的に畳む
     setTableOpen(prev => ({ ...prev, [`${seating[rIdx].round}-${table.tableNumber}`]: false }));
 
-    // この回戦の全卓の送信が終わった瞬間に、次の回戦の開始時刻（＝今 + 休憩時間）を決める。
-    // 他の端末で送信された卓を見落とさないよう、サーバー上の最新状態も確認する。
-    const thisRound = seating[rIdx];
-    if (thisRound.round < roundsCount) {
-      let serverRound: Round | undefined;
-      try {
-        const latest = await api.getCurrentTournament();
-        serverRound = (latest?.seating as Round[] | undefined)?.find(x => x.round === thisRound.round);
-      } catch { /* 取得できなくても手元の状態で判定する */ }
-      const allSubmitted = thisRound.tables.length > 0 && thisRound.tables.every(t =>
-        t.isSubmitted || !!serverRound?.tables.find(x => x.tableNumber === t.tableNumber)?.isSubmitted);
-      if (allSubmitted) {
-        const nextRound = thisRound.round + 1;
-        updateTimer(prev => (prev.startAts[nextRound]
-          ? prev
-          : { ...prev, startAts: { ...prev.startAts, [nextRound]: Date.now() + prev.breakMinutes * 60 * 1000 } }));
-      }
-    }
+    // この回戦の全卓の送信が終わった瞬間に、次の回戦のタイマーを始める（念のため、数秒後にも2回確かめる）
+    const submittedRoundNo = seating[rIdx].round;
+    await tryStartNextRoundTimer(submittedRoundNo);
+    setTimeout(() => { tryStartNextRoundTimer(submittedRoundNo); }, 4000);
+    setTimeout(() => { tryStartNextRoundTimer(submittedRoundNo); }, 10000);
   };
 
   const handleRevokeTable = async (rIdx: number, tIdx: number) => {
@@ -7743,6 +7760,25 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                       }}
                       className="w-full py-2.5 rounded-lg font-black text-sm bg-emerald-600 hover:bg-emerald-700 text-white transition"
                     >▶ 1回戦のタイマーを開始（{timerState.breakMinutes}分）</button>
+                  );
+                })()}
+                {(() => {
+                  // 全卓が終わっているのに、次の回戦のタイマーが始まっていないときの手動の保険
+                  if (tournamentPhase !== 'playing') return null;
+                  const pendingNext = seating
+                    .filter(r => isRoundFinished(r) && r.round < roundsCount && timerState.startAts[r.round + 1] === undefined && seating.some(x => x.round === r.round + 1))
+                    .sort((a, b) => b.round - a.round)[0];
+                  if (!pendingNext) return null;
+                  const nr = pendingNext.round + 1;
+                  return (
+                    <button
+                      onClick={() => {
+                        if (!window.confirm(`${nr}回戦のタイマーを開始しますか？\n全員の画面に、${timerState.breakMinutes}分のカウントダウンと自分の卓が表示されます。`)) return;
+                        updateTimer(prev => ({ ...prev, startAts: { ...prev.startAts, [nr]: Date.now() + prev.breakMinutes * 60 * 1000 } }));
+                        setShowTimerSettings(false);
+                      }}
+                      className="w-full mt-2 py-2.5 rounded-lg font-black text-sm bg-emerald-600 hover:bg-emerald-700 text-white transition"
+                    >▶ {nr}回戦のタイマーを開始（{timerState.breakMinutes}分）</button>
                   );
                 })()}
               </div>
