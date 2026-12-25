@@ -89,8 +89,11 @@ const adoptRevocations = (local: Round[], server: Round[]): { rounds: Round[]; c
   const rounds = local.map(lr => {
     const sr = server.find(x => x.round === lr.round);
     if (!sr) return lr;
-    let tChanged = false;
-    const tables = lr.tables.map(lt => {
+    // 運営が削除した卓は、手元にあっても取り除く（古い画面が保存し直して、復活させないため）
+    const removed = Array.from(new Set([...(lr.removedTables || []), ...(sr.removedTables || [])]));
+    const baseTables = lr.tables.filter(t => !removed.includes(t.tableNumber));
+    let tChanged = baseTables.length !== lr.tables.length || removed.length !== (lr.removedTables || []).length;
+    const tables = baseTables.map(lt => {
       const st = sr.tables.find(x => x.tableNumber === lt.tableNumber);
       if (st && (st.revokedAt || 0) > (lt.revokedAt || 0)) {
         tChanged = true;
@@ -98,7 +101,7 @@ const adoptRevocations = (local: Round[], server: Round[]): { rounds: Round[]; c
       }
       return lt;
     });
-    if (tChanged) { changed = true; return { ...lr, tables }; }
+    if (tChanged) { changed = true; return { ...lr, tables, ...(removed.length > 0 ? { removedTables: removed } : {}) }; }
     return lr;
   });
   return { rounds, changed };
@@ -113,6 +116,7 @@ type Round = {
   mode?: 'normal' | 'planned' | 'rankTopFirst' | 'rankBottomFirst'; // planned: 順位に関係なく、直前の回戦までの同卓を避けて抽選する（特別プロがいる大会の、後決めの回戦）
   isPending?: boolean;  // 卓組がまだ決定していない
   sitOutIds?: string[]; // 抜け番
+  removedTables?: number[]; // 運営が削除した卓の番号。古い画面が、削除した卓を保存し直して復活させてしまうのを防ぐ印
 };
 
 // 出場試合数の限定。出場する回戦を個別に指定する（例: 1〜3回戦と7〜9回戦、2・5・8回戦 など、連続していなくてもよい）。
@@ -2848,7 +2852,7 @@ function separateSpecials<T extends { id: string }>(groups: T[][], isSp: (x: T) 
 
 // 大会リセットの世代。リセットのたびに新しい値になり、これより古い世代の画面（リセット前の内容を開いたままの端末）からの保存は受け付けない
 let currentResetEpoch = 0;
-const APP_BUILD = '2026-12-23-g'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
+const APP_BUILD = '2026-12-23-h'; // 画面の版。大会データに「どの版が書いたか」を残す（古い版の画面が書き込んだかを見分けるため）
 
 const countSubmittedTables = (seating: any): number =>
   Array.isArray(seating) ? seating.reduce((n: number, r: any) => n + (Array.isArray(r?.tables) ? r.tables.filter((t: any) => t?.isSubmitted).length : 0), 0) : 0;
@@ -3313,6 +3317,15 @@ export default function Home() {
   const [drawingAnnounced, setDrawingAnnounced] = useState(false);
   // 成績表（Xへは手動で投稿する。表を画面に出してスクリーンショットを撮る）
   const [showSheet, setShowSheet] = useState(true);
+  // 成績表（Xポスト用）から外す選手。この端末の設定（再読み込みしても残る）。外した選手は順位の計算からも除かれる
+  const [sheetHiddenIds, setSheetHiddenIds] = useState<string[]>([]);
+  useEffect(() => {
+    try { const raw = localStorage.getItem('sheetHiddenIds'); if (raw) { const a = JSON.parse(raw); if (Array.isArray(a)) setSheetHiddenIds(a.filter((x: any) => typeof x === 'string')); } } catch { /* 無視 */ }
+  }, []);
+  const updateSheetHidden = (ids: string[]) => {
+    setSheetHiddenIds(ids);
+    try { localStorage.setItem('sheetHiddenIds', JSON.stringify(ids)); } catch { /* 無視 */ }
+  };
   // 成績表をどの回戦終了時点で出すか（null = 最新）。投稿し忘れた回戦に巻き戻すのに使う
   const [sheetRound, setSheetRound] = useState<number | null>(null);
   const [isArchivingCurrent, setIsArchivingCurrent] = useState(false);
@@ -3651,8 +3664,11 @@ export default function Home() {
             }
             // 運営が送信を取り消した卓は、サーバーの内容（未送信）に合わせる
             // 未送信だった卓が、他の端末で送信済みになっていれば取り込む（自分が取り消したあとに、取り消し前の古い「送信済み」が残っていても戻さない）
-            let tablesChanged = false;
-            const tables = lr.tables.map(lt => {
+            // 運営が削除した卓は、手元にあっても取り除く（古い画面が保存し直して、復活させないため）
+            const removed = Array.from(new Set([...(lr.removedTables || []), ...(sr.removedTables || [])]));
+            const baseTables = lr.tables.filter(t => !removed.includes(t.tableNumber));
+            let tablesChanged = baseTables.length !== lr.tables.length || removed.length !== (lr.removedTables || []).length;
+            const tables = baseTables.map(lt => {
               const stRev = sr.tables.find(x => x.tableNumber === lt.tableNumber);
               if (stRev && (stRev.revokedAt || 0) > (lt.revokedAt || 0)) {
                 tablesChanged = true;
@@ -3666,7 +3682,7 @@ export default function Home() {
               }
               return lt;
             });
-            if (tablesChanged) { changed = true; return { ...lr, tables }; }
+            if (tablesChanged) { changed = true; return { ...lr, tables, ...(removed.length > 0 ? { removedTables: removed } : {}) }; }
             return lr;
           });
           return changed ? next : prev;
@@ -4573,7 +4589,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     const base = Array.from(entrantIds)
       .map(id => {
         const pl = players.find(x => x.id === id);
-        if (!pl || isKuroko(pl.name) || isPro(pl.name) || isLimitedPlayer(id)) return null;
+        if (!pl || isKuroko(pl.name) || isPro(pl.name) || isLimitedPlayer(id) || sheetHiddenIds.includes(id)) return null;
         const rounds = perRound.get(id) || (new Array(roundsCount).fill(null) as SheetRound[]);
         const point = rounds.reduce((sum, d) => sum + (d ? d.total : 0), 0);
         return { name: pl.name, rounds, point, season: pl.totalPoint - (laterPoints.get(id) || 0), games: rounds.filter(d => d).length };
@@ -5330,6 +5346,107 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
     setSeating(updated);
     setSwapSeatA(''); setSwapSeatB('');
     alert('入れ替えました。');
+  };
+
+  // ----------------------------------------
+  // F2. 送信済みの卓の修正（大会終了後など）。他の卓・他の回戦は変えない
+  // ----------------------------------------
+  const [fixSeatKey, setFixSeatKey] = useState('');
+  const [fixWithId, setFixWithId] = useState('');
+  const [deleteTableKey, setDeleteTableKey] = useState('');
+  // 送信済みの卓の席の一覧
+  const submittedSeats = seating.flatMap((r, rIdx) =>
+    r.isPending ? [] : r.tables.flatMap((t, tIdx) =>
+      !t.isSubmitted ? [] : t.players.map((p, pIdx) => ({
+        key: `${rIdx}-${tIdx}-${pIdx}`,
+        label: `${r.round}回戦 ${tableName(t.tableNumber)} ${p.wind}家 : ${proMarkedName(p.name)}（${p.score * 100}点 / ${p.point.toFixed(1)}pt）`,
+        rIdx, tIdx, pIdx,
+      }))
+    )
+  );
+  // 削除できる卓の一覧（送信済み・未送信どちらも）
+  const deletableTables = seating.flatMap((r, rIdx) =>
+    r.isPending ? [] : r.tables.map((t, tIdx) => ({
+      key: `${rIdx}-${tIdx}`,
+      label: `${r.round}回戦 ${tableName(t.tableNumber)}（${t.players.map(p => proMarkedName(p.name)).join('・')}）${t.isSubmitted ? ' 送信済み' : ' 未送信'}`,
+      rIdx, tIdx,
+    }))
+  );
+  // どの卓にも席が残っていない選手は、今大会の参加者から外す（成績表に、0試合の行として残らないように）
+  const stillSeated = (rounds: Round[], playerId: string) => rounds.some(r => r.tables.some(t => t.players.some(p => p.playerId === playerId)));
+
+  // 送信済みの卓の選手を、別の選手に入れ替える。素点・ポイントはそのまま。通算ポイントは、元の選手から引いて、新しい選手に足す。
+  const handleFixSubmittedSeat = async () => {
+    if (!isAdmin || !fixSeatKey || !fixWithId) return;
+    const seat = submittedSeats.find(x => x.key === fixSeatKey);
+    if (!seat) { alert('対象の席が見つかりません。画面を確認してください。'); return; }
+    const newPlayer = dbPlayers.find(x => x.id === fixWithId);
+    if (!newPlayer) return;
+    const round = seating[seat.rIdx];
+    const table = round.tables[seat.tIdx];
+    if (!table.isSubmitted) { alert('この卓は送信済みではありません。'); return; }
+    const old = table.players[seat.pIdx];
+    if (old.playerId === newPlayer.id) { alert('同じ選手です。'); return; }
+    if (table.players.some((p, i) => p.playerId === newPlayer.id && i !== seat.pIdx)) { alert('その選手は同じ卓に既にいます。'); return; }
+    const dup = round.tables.some((t, ti) => ti !== seat.tIdx && t.players.some(p => p.playerId === newPlayer.id));
+    if (!window.confirm(`【送信済みの卓の選手を差し替えます】\n\n${round.round}回戦 ${tableName(table.tableNumber)} ${old.wind}家\n${proMarkedName(old.name)} → ${proMarkedName(newPlayer.name)}\n\n・素点 ${old.score * 100}点 / ${old.point.toFixed(1)}pt は、そのままです\n・通算ポイント: ${old.name} から ${old.point.toFixed(1)}pt を引き、${newPlayer.name} に足します\n・他の卓・他の回戦は、変わりません\n${dup ? `\n⚠️ ${newPlayer.name} は、同じ${round.round}回戦の別の卓にも結果があります（同じ回戦に2回出たことになります）。\n` : ''}\nよろしいですか？`)) return;
+    if (!(await takeBackup('選手の差し替え前')) && !window.confirm('バックアップを保存できませんでした。このまま差し替えますか？')) return;
+    try {
+      await api.updatePlayersScores([{ id: old.playerId, pointDelta: -old.point }, { id: newPlayer.id, pointDelta: old.point }]);
+    } catch (e: any) {
+      alert(`通算ポイントの更新でエラーが発生しました。差し替えは行っていません。\n${e?.message || ''}\n\n（一部の通算だけ変わっている可能性があります。「通算を検算して修正」で直せます）`);
+      setDbPlayers(await api.getPlayers());
+      return;
+    }
+    setDbPlayers(await api.getPlayers());
+    // revokedAt を更新すると、他の端末が、この卓の最新の内容に置き換える（古い画面が、元の選手の内容を保存し直さないため）
+    const updated = seating.map((r, ri) => ri !== seat.rIdx ? r : {
+      ...r,
+      tables: r.tables.map((t, ti) => ti !== seat.tIdx ? t : {
+        ...t,
+        revokedAt: Date.now(),
+        players: t.players.map((p, pi) => pi !== seat.pIdx ? p : { ...p, playerId: newPlayer.id, name: newPlayer.name }),
+      }),
+    });
+    setSeating(updated);
+    let nextEntry = entryPlayerIds.includes(newPlayer.id) ? entryPlayerIds : [...entryPlayerIds, newPlayer.id];
+    if (!stillSeated(updated, old.playerId)) nextEntry = nextEntry.filter(id => id !== old.playerId);
+    if (nextEntry !== entryPlayerIds) setEntryPlayerIds(nextEntry);
+    setFixSeatKey(''); setFixWithId('');
+    alert(`差し替えました。\n${proMarkedName(old.name)} → ${proMarkedName(newPlayer.name)}`);
+  };
+
+  // 卓を丸ごと削除する。送信済みなら、その卓の成績を通算ポイントから差し引く。他の卓の番号・内容は変えない。
+  const handleDeleteTable = async () => {
+    if (!isAdmin || !deleteTableKey) return;
+    const opt = deletableTables.find(x => x.key === deleteTableKey);
+    if (!opt) { alert('対象の卓が見つかりません。画面を確認してください。'); return; }
+    const round = seating[opt.rIdx];
+    const table = round.tables[opt.tIdx];
+    if (round.tables.length <= 1) { alert('その回戦の最後の1卓は、削除できません。'); return; }
+    const names = table.players.map(p => proMarkedName(p.name)).join('・');
+    if (!window.confirm(`【警告】${round.round}回戦 ${tableName(table.tableNumber)} を、丸ごと削除します。\n\n選手: ${names}\n${table.isSubmitted ? '・送信済みなので、この卓の成績の分を、各選手の通算ポイントから差し引きます\n' : ''}・他の卓の番号・内容、他の回戦は、変わりません\n\nよろしいですか？`)) return;
+    if (!(await takeBackup('卓の削除前')) && !window.confirm('バックアップを保存できませんでした。このまま削除しますか？')) return;
+    if (table.isSubmitted) {
+      try {
+        await api.updatePlayersScores(table.players.map(p => ({ id: p.playerId, pointDelta: -p.point })));
+      } catch (e: any) {
+        alert(`通算ポイントの更新でエラーが発生しました。削除は行っていません。\n${e?.message || ''}\n\n（一部の通算だけ変わっている可能性があります。「通算を検算して修正」で直せます）`);
+        setDbPlayers(await api.getPlayers());
+        return;
+      }
+      setDbPlayers(await api.getPlayers());
+    }
+    const updated = seating.map((r, ri) => ri !== opt.rIdx ? r : {
+      ...r,
+      tables: r.tables.filter((_, ti) => ti !== opt.tIdx),
+      removedTables: [...(r.removedTables || []), table.tableNumber],
+    });
+    setSeating(updated);
+    const gone = table.players.map(p => p.playerId).filter(id => !stillSeated(updated, id));
+    if (gone.length > 0) setEntryPlayerIds(entryPlayerIds.filter(id => !gone.includes(id)));
+    setDeleteTableKey('');
+    alert(`${round.round}回戦 ${tableName(table.tableNumber)} を削除しました。`);
   };
 
   // ----------------------------------------
@@ -9695,6 +9812,24 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                       </div>
                     )}
 
+                    {/* 成績表から外す選手（順位の計算からも除かれる） */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-bold text-[#82786b] mr-1">成績表から外す選手:</span>
+                      {sheetHiddenIds.map(id => {
+                        const pl = dbPlayers.find(x => x.id === id);
+                        return (
+                          <button key={id} onClick={() => updateSheetHidden(sheetHiddenIds.filter(x => x !== id))} className="text-xs font-bold px-2.5 py-1 rounded-lg border bg-red-50 border-red-200 text-red-700 hover:bg-red-100" title="クリックで、成績表に戻す">
+                            {pl ? pl.name : '（不明な選手）'} ✕
+                          </button>
+                        );
+                      })}
+                      <select value="" onChange={e => { if (e.target.value) updateSheetHidden([...sheetHiddenIds, e.target.value]); }} className="text-xs p-1.5 border rounded-lg bg-white">
+                        <option value="">選手を選んで外す...</option>
+                        {dbPlayers.filter(x => entryPlayerIds.includes(x.id) && !sheetHiddenIds.includes(x.id) && !isKuroko(x.name) && !isPro(x.name)).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+                      </select>
+                      <span className="text-[11px] text-[#a99d8c]">※ 外した選手は順位の計算からも除かれ、他の選手の順位が繰り上がります（この端末だけの設定）</span>
+                    </div>
+
                     {showSheet && (() => {
                       const roundNos = sheetRoundNos();
                       const rows = buildSheetRows(roundNos);
@@ -9719,7 +9854,7 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                     <div className="flex items-start justify-between gap-4">
                       <h3 className="font-black text-[#2d2721]">🛠️ 選手の追加・差し替え（管理者用）</h3>
                       <p className="text-[11px] text-[#a99d8c] text-right leading-relaxed">
-                        誤操作防止のため、確認ダイアログを経てから反映されます。<br />送信済みの卓は変更できません。
+                        誤操作防止のため、確認ダイアログを経てから反映されます。<br />①〜③は未送信の卓用です。送信済みの卓は、④⑤で修正します。
                       </p>
                     </div>
 
@@ -9776,6 +9911,40 @@ const rankIdx2 = new Map(ordered.map((x, i) => [x.id, i] as [string, number]));
                         </select>
                         <button onClick={handleSwapSeats} disabled={!swapSeatA || !swapSeatB} className="px-4 py-2.5 rounded-lg font-bold text-sm bg-teal-600 hover:bg-teal-700 text-white disabled:bg-[#e7dfd1] disabled:text-[#a99d8c] transition">
                           入れ替える
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 送信済みの卓の修正 */}
+                    <div className="p-4 bg-[#fff6f3] rounded-xl border border-[#fbddd3]">
+                      <h4 className="font-bold text-sm text-[#473f36] mb-1">④ 送信済みの卓の選手を差し替え（成績の修正）</h4>
+                      <p className="text-[11px] text-[#82786b] mb-3 leading-relaxed">別の選手の名前で入力してしまったとき用です。素点・ポイントはそのままで、選手だけを入れ替えます。通算ポイントも、元の選手から引いて、新しい選手に足します。他の卓・他の回戦は変わりません。</p>
+                      <div className="grid md:grid-cols-3 gap-3 items-center">
+                        <select value={fixSeatKey} onChange={e => setFixSeatKey(e.target.value)} className="p-2.5 border rounded-lg bg-white text-sm">
+                          <option value="">対象の席を選ぶ（送信済み）...</option>
+                          {submittedSeats.map(x => <option key={x.key} value={x.key}>{x.label}</option>)}
+                        </select>
+                        <select value={fixWithId} onChange={e => setFixWithId(e.target.value)} className="p-2.5 border rounded-lg bg-white text-sm">
+                          <option value="">正しい選手を選ぶ...</option>
+                          {dbPlayers.map(x => <option key={x.id} value={x.id}>{proMarkedName(x.name)}{entryPlayerIds.includes(x.id) ? '' : '（未エントリー）'}</option>)}
+                        </select>
+                        <button onClick={handleFixSubmittedSeat} disabled={!fixSeatKey || !fixWithId} className="px-4 py-2.5 rounded-lg font-bold text-sm bg-[#c8361e] hover:bg-[#a82d19] text-white disabled:bg-[#e7dfd1] disabled:text-[#a99d8c] transition">
+                          差し替える
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 卓の削除 */}
+                    <div className="p-4 bg-[#fff6f3] rounded-xl border border-[#fbddd3]">
+                      <h4 className="font-bold text-sm text-[#473f36] mb-1">⑤ 卓を丸ごと削除</h4>
+                      <p className="text-[11px] text-[#82786b] mb-3 leading-relaxed">送信済みの卓は、その成績の分を通算ポイントから差し引きます。他の卓の番号・内容、他の回戦は変わりません。その回戦の最後の1卓は削除できません。</p>
+                      <div className="grid md:grid-cols-3 gap-3 items-center">
+                        <select value={deleteTableKey} onChange={e => setDeleteTableKey(e.target.value)} className="md:col-span-2 p-2.5 border rounded-lg bg-white text-sm">
+                          <option value="">削除する卓を選ぶ...</option>
+                          {deletableTables.map(x => <option key={x.key} value={x.key}>{x.label}</option>)}
+                        </select>
+                        <button onClick={handleDeleteTable} disabled={!deleteTableKey} className="px-4 py-2.5 rounded-lg font-bold text-sm bg-[#2d2721] hover:bg-black text-white disabled:bg-[#e7dfd1] disabled:text-[#a99d8c] transition">
+                          卓を削除する
                         </button>
                       </div>
                     </div>
